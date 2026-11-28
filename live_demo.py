@@ -771,6 +771,8 @@ def main():
                 route_throttle = edge_inst.throttle_hint
                 route_brake = edge_inst.brake_hint
                 if minimap is not None:
+                    if edge_inst.new_destination:
+                        minimap.set_destination(*edge_inst.new_destination)
                     if edge_inst.new_polyline_2d:
                         minimap.set_route(edge_inst.new_polyline_2d, edge_inst.remaining_distance_m)
                     minimap.update_progress(

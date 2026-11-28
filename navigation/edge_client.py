@@ -85,6 +85,7 @@ class EdgeStepInstruction:
     route_progress_pct: float
     needs_replan: bool
     new_polyline_2d: Optional[List[Tuple[float, float]]] = None
+    new_destination: Optional[Tuple[float, float]] = None
     latency_ms: float = 0.0
     using_fallback: bool = False
 
@@ -284,6 +285,11 @@ class EdgeNavClient:
             self.consecutive_failures = 0
 
             new_poly = None
+            new_dest = None
+            if resp.get("new_destination"):
+                nd = resp["new_destination"]
+                new_dest = (float(nd[0]), float(nd[1]))
+                self.active_plan.destination = new_dest
             if resp.get("new_waypoints"):
                 new_wps = resp["new_waypoints"]
                 new_plan = _build_local_route_plan(
@@ -307,6 +313,7 @@ class EdgeNavClient:
                 route_progress_pct=float(resp["route_progress_pct"]),
                 needs_replan=bool(resp["needs_replan"]),
                 new_polyline_2d=new_poly,
+                new_destination=new_dest,
                 latency_ms=round(latency_ms, 2),
                 using_fallback=False,
             )
