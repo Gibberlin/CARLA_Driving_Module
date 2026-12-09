@@ -22,7 +22,7 @@ except ImportError:
 DEFAULT_ROAD_CACHE_PATH = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
     "config",
-    "town03_roads_cache.json",
+    "town04_roads_cache.json",
 )
 ROAD_CACHE_DIRECTORY = os.path.dirname(DEFAULT_ROAD_CACHE_PATH)
 MAP_INTERIOR_FRACTION = 0.1
@@ -40,7 +40,7 @@ def map_cache_key(map_name: str) -> str:
 def road_cache_path_for_map(map_name: str) -> str:
     """Return the road-cache path for one CARLA map."""
     key = map_cache_key(map_name)
-    if key == "town03":
+    if key == "town04":
         return DEFAULT_ROAD_CACHE_PATH
     return os.path.join(ROAD_CACHE_DIRECTORY, f"{key}_roads_cache.json")
 
@@ -152,7 +152,7 @@ class Minimap:
             self.position = "top-right"
         self.opacity = max(0.0, min(1.0, float(opacity)))
         self.padding = padding
-        source_map_name = map_name or getattr(carla_map, "name", None) or "Town03"
+        source_map_name = map_name or getattr(carla_map, "name", None) or "Town04"
         self.map_name = source_map_name.replace("\\", "/").rstrip("/").rsplit("/", 1)[-1]
         self.map_key = map_cache_key(self.map_name)
         self.road_cache_path = road_cache_path or road_cache_path_for_map(self.map_name)

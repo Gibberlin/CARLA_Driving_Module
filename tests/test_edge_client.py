@@ -69,14 +69,14 @@ class TestEdgeClientAndFallback(unittest.TestCase):
             self.assertIsNotNone(health)
             self.assertEqual(health["status"], "ONLINE")
 
-            # Vehicle standing at (92.0, 76.0) in Town01
+            # Vehicle standing at (0.0, 0.0) in Town04
             plan = client.plan_route(
-                map_name="Town01",
-                origin=(92.0, 76.0, 0.0),
-                destination=(334.0, 252.0),
+                map_name="Town04",
+                origin=(0.0, 0.0, 0.0),
+                destination=(200.0, 150.0),
             )
             self.assertIsNotNone(plan)
-            self.assertGreater(len(plan.polyline_2d), 50)
+            self.assertGreater(len(plan.polyline_2d), 20)
 
             # Live step from Node 2
             p0 = plan.polyline_2d[0]

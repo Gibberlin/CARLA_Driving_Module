@@ -110,7 +110,7 @@ def parse_args():
     parser.add_argument("--host", default="localhost")
     parser.add_argument("--port", type=int, default=2000)
     parser.add_argument("--tm-port", type=int, default=8000)
-    parser.add_argument("--town", default=None, help="optionally load a map such as Town03")
+    parser.add_argument("--town", default="Town04", help="CARLA map to use (default and only supported: Town04)")
     parser.add_argument("--weights", default=r"steer_model.pth", help="Kritty steering state-dict path")
     parser.add_argument("--norm", default=r"steer_normalisation_params.csv", help="Kritty steering normalisation parameters")
     parser.add_argument("--fusion-weights", default=None,
@@ -414,7 +414,13 @@ def main():
         client.set_timeout(30.0)
         if args.navigation:
             print("[navigation] Route navigation is disabled (limited to Town03; deferred until general multi-town navigation is ready). Running in direct driving mode.")
-        world = client.load_world(args.town) if args.town else client.get_world()
+        requested_town = (args.town or "Town04").strip()
+        if requested_town.replace("\\", "/").rstrip("/").split("/")[-1].lower() not in ("town04", "town04_opt"):
+            raise ValueError(f"Only Town04 is supported in this configuration (got {requested_town!r})")
+        world = client.get_world()
+        active_map_short = world.get_map().name.replace("\\", "/").rstrip("/").split("/")[-1].lower()
+        if active_map_short not in ("town04", "town04_opt"):
+            world = client.load_world(requested_town)
         spawn_points = world.get_map().get_spawn_points()
         original_settings = world.get_settings()
         settings = world.get_settings()
