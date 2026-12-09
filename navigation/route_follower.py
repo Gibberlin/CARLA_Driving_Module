@@ -109,12 +109,16 @@ class RouteFollower:
             self.state = NavigationState.FAILED
             return 0.0, 0.0, 1.0, False
 
-        # 1. Check distance to final destination
+        # 1. Check distance to final destination (or end-of-route arrival zone)
         dist_to_destination = math.sqrt(
             (self.destination[0] - current_x) ** 2
             + (self.destination[1] - current_y) ** 2
         )
-        if dist_to_destination <= self.arrival_radius_m:
+        at_route_end = self.current_index >= max(0, len(self.polyline_2d) - 2)
+        in_arrival_zone = (dist_to_destination <= self.arrival_radius_m) or (
+            at_route_end and dist_to_destination <= max(self.arrival_radius_m * 2.0, 8.0)
+        )
+        if in_arrival_zone:
             if speed_kmh < 3.0:
                 self.state = NavigationState.ARRIVED
                 print(f"[navigation] ARRIVED at destination ({self.destination[0]:.1f}, {self.destination[1]:.1f})")
@@ -137,9 +141,10 @@ class RouteFollower:
         self.current_index = max(self.current_index, best_idx)
         lateral_departure = math.sqrt(min_dist_sq)
 
-        # 3. Check for route departure (needs replan)
+        # 3. Check for route departure (needs replan) — never replan near destination
         needs_replan = False
-        if lateral_departure > self.replan_off_route_m:
+        near_destination = dist_to_destination <= max(self.arrival_radius_m * 2.5, 12.0)
+        if lateral_departure > self.replan_off_route_m and not near_destination and not at_route_end:
             self.off_route_ticks += 1
             if self.off_route_ticks > 20 and self.time_since_last_replan > self.replan_cooldown_s:
                 self.state = NavigationState.REPLANNING

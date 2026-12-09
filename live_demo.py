@@ -443,9 +443,10 @@ def main():
             ]
             random.Random(2026).shuffle(traffic_spawn_points)
         else:
-            random.shuffle(spawn_points)
-            ego_spawn = spawn_points.pop()
-            traffic_spawn_points = spawn_points
+            # Fixed starting point (spawn index 0) for consistent mission start
+            ego_spawn = spawn_points[0]
+            traffic_spawn_points = spawn_points[1:]
+            random.Random(2026).shuffle(traffic_spawn_points)
 
         ego_bp = blueprints.find("vehicle.tesla.model3")
         ego = world.try_spawn_actor(ego_bp, ego_spawn)
@@ -592,28 +593,40 @@ def main():
             if args.edge_nav_url:
                 from navigation.edge_client import EdgeNavClient
 
+                # When Edge Navigation is active, hand control to Model + Edge Nav (not CARLA autopilot)
+                state["auto"] = False
+                ego.set_autopilot(False, tm.get_port())
+
                 edge_client = EdgeNavClient(
                     base_url=args.edge_nav_url,
                     step_timeout_s=args.edge_timeout,
                     step_stride=args.edge_step_stride,
                     target_speed_kmh=args.target_speed,
-                    arrival_radius_m=2.5,
+                    arrival_radius_m=5.0,
                 )
+                wait_for_ui = args.destination is None
                 edge_plan = edge_client.plan_route(
                     map_name=world.get_map().name,
                     origin=(ego_spawn.location.x, ego_spawn.location.y, ego_spawn.rotation.yaw),
-                    destination=dest_coords,
+                    destination=dest_coords if not wait_for_ui else None,
+                    wait_for_destination=wait_for_ui,
                 )
                 if edge_plan is not None:
-                    if minimap is not None:
-                        minimap.set_destination(*edge_plan.destination)
-                        minimap.set_route(edge_plan.polyline_2d, edge_plan.total_distance_m)
+                    if edge_plan.polyline_2d:
+                        if minimap is not None:
+                            minimap.set_destination(*edge_plan.destination)
+                            minimap.set_route(edge_plan.polyline_2d, edge_plan.total_distance_m)
+                        print(
+                            f"[edge-node2] Connected to {args.edge_nav_url} | "
+                            f"route_id={edge_plan.route_id}, {len(edge_plan.polyline_2d)} waypoints, "
+                            f"{edge_plan.total_distance_m:.1f} m to ({edge_plan.destination[0]:.1f}, {edge_plan.destination[1]:.1f})"
+                        )
+                    else:
+                        print(
+                            f"[edge-node2] Connected to {args.edge_nav_url} | "
+                            f"route_id={edge_plan.route_id} | Waiting for destination selection on /dashboard..."
+                        )
                     route_active = True
-                    print(
-                        f"[edge-node2] Connected to {args.edge_nav_url} | "
-                        f"route_id={edge_plan.route_id}, {len(edge_plan.polyline_2d)} waypoints, "
-                        f"{edge_plan.total_distance_m:.1f} m to ({edge_plan.destination[0]:.1f}, {edge_plan.destination[1]:.1f})"
-                    )
                 else:
                     print(f"[edge-node2] Warning: Edge server returned no route; falling back to local router")
                     edge_client.close()
@@ -829,17 +842,20 @@ def main():
                     brake = float(navigation_control.brake)
                 elif route_active and route_steer is not None:
                     if edge_inst is not None:
-                        if args.edge_steer_mode == "blend":
-                            steer_command = blend_model_and_navigation_steering(
-                                steer_command, route_steer
-                            )
-                        elif args.edge_steer_mode == "nav_only":
-                            steer_command = route_steer
-                        # "model_only": keep PilotNet steer_command untouched
-                        throttle = route_throttle
-                        brake = route_brake
-                        if edge_inst.nav_state == "ARRIVED":
+                        if edge_inst.nav_state == "AWAITING_DESTINATION":
                             throttle, brake, steer_command = 0.0, 1.0, 0.0
+                        else:
+                            if args.edge_steer_mode == "blend":
+                                steer_command = blend_model_and_navigation_steering(
+                                    steer_command, route_steer
+                                )
+                            elif args.edge_steer_mode == "nav_only":
+                                steer_command = route_steer
+                            # "model_only": keep PilotNet steer_command untouched
+                            throttle = route_throttle
+                            brake = route_brake
+                            if edge_inst.nav_state == "ARRIVED":
+                                throttle, brake, steer_command = 0.0, 1.0, 0.0
                     else:
                         steer_command = route_steer
                         throttle = route_throttle
@@ -854,10 +870,15 @@ def main():
                         speed_error = args.target_speed - speed
                         throttle = float(np.clip(speed_error * 0.04, 0.0, 0.5))
                         brake = float(np.clip(-speed_error * 0.04, 0.0, 1.0))
+                arrived_lock = (
+                    (edge_inst is not None and edge_inst.nav_state == "ARRIVED")
+                    or (route_follower is not None and NavigationState is not None and route_follower.state == NavigationState.ARRIVED)
+                )
                 ego.apply_control(carla.VehicleControl(
                     throttle=throttle,
                     steer=steer_command,
                     brake=brake,
+                    hand_brake=arrived_lock,
                 ))
                 model_time_run += args.fixed_delta
             if failsafe_active:

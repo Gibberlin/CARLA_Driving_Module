@@ -185,6 +185,7 @@ class EdgeNavClient:
         map_name: str,
         origin: Tuple[float, float, float] | Tuple[float, float],
         destination: Optional[Tuple[float, float]] = None,
+        wait_for_destination: bool = False,
     ) -> Optional[EdgeRoutePlan]:
         """Requests a route from Node 2 using the vehicle's current standing `origin`."""
         payload: Dict[str, Any] = {
@@ -192,12 +193,33 @@ class EdgeNavClient:
             "origin": [float(v) for v in origin],
             "target_speed_kmh": self.target_speed_kmh,
             "arrival_radius_m": self.arrival_radius_m,
+            "wait_for_destination": bool(wait_for_destination),
         }
         if destination is not None:
             payload["destination"] = [float(destination[0]), float(destination[1])]
 
         data = self._post_json("/plan_route", payload, timeout_s=self.plan_timeout_s)
-        if data.get("status") != "SUCCESS":
+        status = data.get("status")
+        if status == "AWAITING_DESTINATION":
+            origin_2d = (float(data["origin"][0]), float(data["origin"][1]))
+            self.route_id = data["route_id"]
+            self.active_plan = EdgeRoutePlan(
+                route_id=self.route_id,
+                map_name=map_name,
+                origin=origin_2d,
+                destination=(0.0, 0.0),
+                total_distance_m=0.0,
+                polyline_2d=[],
+                maneuvers=[],
+            )
+            self._fallback_follower.clear()
+            self._tick_count = 0
+            self._last_instruction = None
+            self.edge_connected = True
+            self.consecutive_failures = 0
+            return self.active_plan
+
+        if status != "SUCCESS":
             return None
 
         waypoints_raw = data["waypoints"]
@@ -246,15 +268,18 @@ class EdgeNavClient:
 
         self._tick_count += 1
 
-        # Always keep the local fallback follower synchronized with current vehicle pose
-        fb_steer, fb_throttle, fb_brake, fb_replan = self._fallback_follower.step(
-            current_x=x,
-            current_y=y,
-            current_yaw_deg=yaw_deg,
-            speed_kmh=speed_kmh,
-            delta_s=delta_s,
-            failsafe_blocked=failsafe_blocked,
-        )
+        # Always keep the local fallback follower synchronized when a route is loaded
+        if self.active_plan.polyline_2d:
+            fb_steer, fb_throttle, fb_brake, fb_replan = self._fallback_follower.step(
+                current_x=x,
+                current_y=y,
+                current_yaw_deg=yaw_deg,
+                speed_kmh=speed_kmh,
+                delta_s=delta_s,
+                failsafe_blocked=failsafe_blocked,
+            )
+        else:
+            fb_steer, fb_throttle, fb_brake, fb_replan = 0.0, 0.0, 1.0, False
 
         # Optional stride throttling to reduce network/CPU overhead when desired
         if (
