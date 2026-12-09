@@ -247,6 +247,77 @@ def traffic_light_status(vehicle):
     return str(getattr(state, "name", state)).rsplit(".", 1)[-1].upper()
 
 
+def should_stop_for_traffic_light(vehicle, light_state):
+    """Returns True when the vehicle is at a RED or YELLOW traffic light."""
+    if light_state not in ("RED", "YELLOW"):
+        return False
+    at_light_fn = getattr(vehicle, "is_at_traffic_light", None)
+    if callable(at_light_fn):
+        return bool(at_light_fn())
+    return True
+
+
+def effective_speed_limit_kmh(vehicle, default_target_speed_kmh):
+    """Caps target speed to CARLA's posted road speed limit when available."""
+    limit_fn = getattr(vehicle, "get_speed_limit", None)
+    if callable(limit_fn):
+        try:
+            limit = float(limit_fn())
+            if limit > 0.0:
+                return min(float(default_target_speed_kmh), limit)
+        except Exception:
+            pass
+    return float(default_target_speed_kmh)
+
+
+class StopSignMonitor:
+    """Enforces a 2-second full stop when approaching CARLA stop-sign landmarks."""
+
+    def __init__(self, hold_seconds=2.0, trigger_distance_m=12.0):
+        self.hold_seconds = float(hold_seconds)
+        self.trigger_distance_m = float(trigger_distance_m)
+        self.active_stop_id = None
+        self.hold_elapsed_s = 0.0
+        self.cleared_ids = set()
+
+    def update(self, world_map, location, speed_kmh, delta_s):
+        if world_map is None:
+            return False
+        try:
+            wp = world_map.get_waypoint(location)
+            landmarks = wp.get_landmarks(self.trigger_distance_m) if wp is not None else []
+        except Exception:
+            return False
+
+        nearby_stop_id = None
+        for lm in landmarks or []:
+            lm_type = str(getattr(lm, "type", "")).lower()
+            lm_name = str(getattr(lm, "name", "")).lower()
+            if lm_type in ("206", "stop") or "stop" in lm_name:
+                lm_id = str(getattr(lm, "id", lm_name or "stop"))
+                if lm_id not in self.cleared_ids:
+                    nearby_stop_id = lm_id
+                    break
+
+        if nearby_stop_id is None:
+            self.active_stop_id = None
+            self.hold_elapsed_s = 0.0
+            return False
+
+        if self.active_stop_id != nearby_stop_id:
+            self.active_stop_id = nearby_stop_id
+            self.hold_elapsed_s = 0.0
+
+        if speed_kmh <= 1.5:
+            self.hold_elapsed_s += float(delta_s)
+            if self.hold_elapsed_s >= self.hold_seconds:
+                self.cleared_ids.add(nearby_stop_id)
+                self.active_stop_id = None
+                self.hold_elapsed_s = 0.0
+                return False
+        return True
+
+
 def find_lead(boxes, classes, width, height):
     cx, cy = width / 2.0, height / 2.0
     focal = width / (2.0 * np.tan(np.radians(CAMERA_FOV / 2.0)))
@@ -383,6 +454,7 @@ def main():
     state = {"auto": args.start_autopilot}
     failsafe_active = False
     last_traffic_light_state = None
+    stop_sign_monitor = StopSignMonitor(hold_seconds=2.0, trigger_distance_m=12.0)
     safety_stop_frames = 0
     stats = {"collisions": 0, "invasions": 0, "collisions_model": 0, "invasions_model": 0}
     stats_lock = threading.Lock()
@@ -683,6 +755,12 @@ def main():
                 last_traffic_light_state = traffic_light_state
 
             speed = speed_kmh(ego)
+            red_light_stop = should_stop_for_traffic_light(ego, traffic_light_state)
+            stop_sign_stop = stop_sign_monitor.update(
+                world.get_map(), ego.get_location(), speed, args.fixed_delta
+            )
+            traffic_rule_stop = red_light_stop or stop_sign_stop
+            effective_speed_cap = effective_speed_limit_kmh(ego, args.target_speed)
             location = ego.get_location()
             if previous_location is not None:
                 step_distance = location.distance(previous_location)
@@ -730,7 +808,8 @@ def main():
                     yaw_deg=ego.get_transform().rotation.yaw,
                     speed_kmh=speed,
                     delta_s=args.fixed_delta,
-                    failsafe_blocked=failsafe_active,
+                    failsafe_blocked=failsafe_active or traffic_rule_stop,
+                    max_speed_kmh=effective_speed_cap,
                 )
                 route_steer = edge_inst.nav_steer
                 route_throttle = edge_inst.throttle_hint
@@ -750,13 +829,14 @@ def main():
                         status=edge_inst.nav_state,
                     )
             elif route_follower is not None and NavigationState is not None and route_follower.state != NavigationState.IDLE:
+                route_follower.cruise_speed_kmh = max(5.0, effective_speed_cap)
                 route_steer, route_throttle, route_brake, needs_replan = route_follower.step(
                     location.x,
                     location.y,
                     ego.get_transform().rotation.yaw,
                     speed,
                     delta_s=args.fixed_delta,
-                    failsafe_blocked=failsafe_active,
+                    failsafe_blocked=failsafe_active or traffic_rule_stop,
                 )
                 navigation_steer = route_steer
                 if planned_route_distance > 0.0:
@@ -827,8 +907,9 @@ def main():
                     hand_brake=arrived_lock,
                 ))
                 model_time_run += args.fixed_delta
-            if failsafe_active:
-                safety_stop_frames += 1
+            if failsafe_active or traffic_rule_stop:
+                if failsafe_active:
+                    safety_stop_frames += 1
                 throttle, brake = 0.0, 1.0
                 safety_steer = (
                     steer_autopilot
@@ -933,6 +1014,10 @@ def main():
                 safety_text = f"EMERGENCY BRAKE | obstacle {obstacle_distance:.1f} m"
             elif failsafe_active:
                 safety_text = "EMERGENCY BRAKE"
+            elif red_light_stop:
+                safety_text = f"TRAFFIC RULE STOP | {traffic_light_state} LIGHT"
+            elif stop_sign_stop:
+                safety_text = "TRAFFIC RULE STOP | STOP SIGN"
             elif obstacle_distance is not None:
                 safety_text = f"Safety clear | nearest actor {obstacle_distance:.1f} m"
             else:
@@ -943,7 +1028,7 @@ def main():
                 (8, 80),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.45,
-                (0, 0, 255) if failsafe_active else (0, 220, 0),
+                (0, 0, 255) if (failsafe_active or traffic_rule_stop) else (0, 220, 0),
                 1,
             )
             if edge_inst is not None:

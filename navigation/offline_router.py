@@ -106,6 +106,7 @@ class OfflineCacheRouter:
         self._cached_graph: Optional[nx.Graph] = None
         self._cached_solver: Optional[DynamicPhysarumSolver] = None
         self._cached_bounds: Dict[str, float] = {}
+        self._directed_out_yaws: Dict[Tuple[float, float], List[float]] = {}
         self._pending_obstacles: Dict[str, DynamicObstacle] = {}
         self.last_diagnostics: Optional[PhysarumDiagnostics] = None
 
@@ -143,6 +144,7 @@ class OfflineCacheRouter:
             data = json.load(f)
 
         graph = nx.Graph()
+        directed_yaws: Dict[Tuple[float, float], List[float]] = {}
         grid = self.snap_grid_m
         for seg in data.get("roads", []):
             if not isinstance(seg, (list, tuple)) or len(seg) < 2:
@@ -152,6 +154,8 @@ class OfflineCacheRouter:
             n2 = (_snap(float(e[0]), grid), _snap(float(e[1]), grid))
             if n1 != n2:
                 graph.add_edge(n1, n2, weight=math.hypot(n1[0] - n2[0], n1[1] - n2[1]))
+                seg_yaw = math.degrees(math.atan2(n2[1] - n1[1], n2[0] - n1[0]))
+                directed_yaws.setdefault(n1, []).append(seg_yaw)
 
         solver = DynamicPhysarumSolver(graph, config=self.physarum_config)
         if self._pending_obstacles:
@@ -162,6 +166,7 @@ class OfflineCacheRouter:
         self._cached_graph = graph
         self._cached_solver = solver
         self._cached_bounds = data.get("bounds", {})
+        self._directed_out_yaws = directed_yaws
         return self._cached_graph, self._cached_bounds
 
     # ------------------------------------------------------------------
@@ -291,7 +296,20 @@ class OfflineCacheRouter:
             )
 
         ox, oy = float(origin[0]), float(origin[1])
-        start_node = min(nodes, key=lambda n: (n[0] - ox) ** 2 + (n[1] - oy) ** 2)
+        if origin_heading is not None and self._directed_out_yaws:
+            hdg = float(origin_heading)
+            nearby = [n for n in nodes if (n[0] - ox) ** 2 + (n[1] - oy) ** 2 <= 36.0]
+            if nearby:
+                def _snap_score(n: Tuple[float, float]) -> Tuple[int, float]:
+                    d2 = (n[0] - ox) ** 2 + (n[1] - oy) ** 2
+                    yaws = self._directed_out_yaws.get(n, [])
+                    aligned = any(abs((y - hdg + 180.0) % 360.0 - 180.0) <= 80.0 for y in yaws)
+                    return (0 if aligned else 1, d2)
+                start_node = min(nearby, key=_snap_score)
+            else:
+                start_node = min(nodes, key=lambda n: (n[0] - ox) ** 2 + (n[1] - oy) ** 2)
+        else:
+            start_node = min(nodes, key=lambda n: (n[0] - ox) ** 2 + (n[1] - oy) ** 2)
 
         if destination is None:
             dx, dy = self._default_destination(map_name, graph, start_node)

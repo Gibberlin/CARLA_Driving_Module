@@ -279,12 +279,19 @@ class EdgeNavClient:
         speed_kmh: float,
         delta_s: float = 0.05,
         failsafe_blocked: bool = False,
+        max_speed_kmh: Optional[float] = None,
     ) -> EdgeStepInstruction:
         """Gets navigation instruction from Node 2, falling back locally on timeout/error."""
         if self.route_id is None or self.active_plan is None:
             raise RuntimeError("No active route; call plan_route() first.")
 
         self._tick_count += 1
+        effective_cruise = (
+            max(5.0, min(self.target_speed_kmh, float(max_speed_kmh)))
+            if max_speed_kmh is not None
+            else self.target_speed_kmh
+        )
+        self._fallback_follower.cruise_speed_kmh = effective_cruise
 
         # Always keep the local fallback follower synchronized when a route is loaded
         if self.active_plan.polyline_2d:
@@ -310,17 +317,20 @@ class EdgeNavClient:
 
         t0 = time.perf_counter()
         try:
+            step_payload: Dict[str, Any] = {
+                "route_id": self.route_id,
+                "x": float(x),
+                "y": float(y),
+                "yaw_deg": float(yaw_deg),
+                "speed_kmh": float(speed_kmh),
+                "delta_s": float(delta_s),
+                "failsafe_blocked": bool(failsafe_blocked),
+            }
+            if max_speed_kmh is not None:
+                step_payload["max_speed_kmh"] = float(max_speed_kmh)
             resp = self._post_json(
                 "/navigation/step",
-                {
-                    "route_id": self.route_id,
-                    "x": float(x),
-                    "y": float(y),
-                    "yaw_deg": float(yaw_deg),
-                    "speed_kmh": float(speed_kmh),
-                    "delta_s": float(delta_s),
-                    "failsafe_blocked": bool(failsafe_blocked),
-                },
+                step_payload,
                 timeout_s=self.step_timeout_s,
             )
             latency_ms = (time.perf_counter() - t0) * 1000.0

@@ -2,8 +2,11 @@ import unittest
 from types import SimpleNamespace
 
 from live_demo import (
+    StopSignMonitor,
+    effective_speed_limit_kmh,
     nearest_obstacle_distance,
     should_apply_emergency_brake,
+    should_stop_for_traffic_light,
     traffic_light_status,
 )
 
@@ -80,6 +83,35 @@ class TestLiveDemoSafety(unittest.TestCase):
         self.assertEqual(traffic_light_status(vehicle), "RED")
         vehicle.traffic_light = None
         self.assertEqual(traffic_light_status(vehicle), "NONE")
+
+    def test_red_yellow_traffic_light_stop_and_speed_limit(self):
+        v = FakeActor(1, 0.0)
+        v.is_at_traffic_light = lambda: True
+        self.assertTrue(should_stop_for_traffic_light(v, "RED"))
+        self.assertTrue(should_stop_for_traffic_light(v, "YELLOW"))
+        self.assertFalse(should_stop_for_traffic_light(v, "GREEN"))
+        v.is_at_traffic_light = lambda: False
+        self.assertFalse(should_stop_for_traffic_light(v, "RED"))
+
+        v.get_speed_limit = lambda: 15.0
+        self.assertAlmostEqual(effective_speed_limit_kmh(v, 30.0), 15.0)
+        v.get_speed_limit = lambda: 50.0
+        self.assertAlmostEqual(effective_speed_limit_kmh(v, 25.0), 25.0)
+
+    def test_stop_sign_monitor_holds_two_seconds_then_clears(self):
+        stop_lm = SimpleNamespace(id="stop_1", type="206", name="StopSign")
+        fake_map = SimpleNamespace(
+            get_waypoint=lambda loc: SimpleNamespace(get_landmarks=lambda d: [stop_lm])
+        )
+        mon = StopSignMonitor(hold_seconds=2.0, trigger_distance_m=12.0)
+        # Moving toward stop sign -> must stop
+        self.assertTrue(mon.update(fake_map, SimpleNamespace(x=0, y=0, z=0), speed_kmh=10.0, delta_s=0.5))
+        # Stopped for 1.0s -> still holding
+        self.assertTrue(mon.update(fake_map, SimpleNamespace(x=0, y=0, z=0), speed_kmh=0.2, delta_s=1.0))
+        # Stopped another 1.0s (total 2.0s) -> cleared to proceed
+        self.assertFalse(mon.update(fake_map, SimpleNamespace(x=0, y=0, z=0), speed_kmh=0.2, delta_s=1.0))
+        # Same stop sign remains cleared
+        self.assertFalse(mon.update(fake_map, SimpleNamespace(x=0, y=0, z=0), speed_kmh=5.0, delta_s=0.5))
 
 
 if __name__ == "__main__":
