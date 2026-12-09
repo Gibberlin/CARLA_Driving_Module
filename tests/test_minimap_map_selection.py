@@ -14,9 +14,9 @@ from visualization.minimap import (
 
 class TestMinimapMapSelection(unittest.TestCase):
     def test_map_paths_are_normalized_and_map_specific(self):
-        self.assertEqual(map_cache_key("Carla/Maps/Town03"), "town03")
+        self.assertEqual(map_cache_key("Carla/Maps/Town04"), "town04")
         self.assertEqual(
-            road_cache_path_for_map("Carla/Maps/Town03"),
+            road_cache_path_for_map("Carla/Maps/Town04"),
             DEFAULT_ROAD_CACHE_PATH,
         )
         self.assertTrue(

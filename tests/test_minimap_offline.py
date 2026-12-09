@@ -1,8 +1,8 @@
-"""Offline Unit Tests for Town03 Minimap and Checkpoints.
+"""Offline Unit Tests for Town04 Minimap and Road Cache.
 
 Runs completely independently of CARLA, OpenCV, or external network access.
-Verifies checkpoint configuration, coordinate transformation, inverted vertical axis,
-yaw calculation, vehicle arrow geometry, positioning, and deterministic algorithms.
+Verifies coordinate transformation, inverted vertical axis, yaw calculation,
+vehicle arrow geometry, positioning, and deterministic algorithms.
 """
 
 import json
@@ -16,88 +16,10 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from navigation.checkpoints import (
-    DEFAULT_CONFIG_PATH,
-    Checkpoint,
-    CheckpointManager,
-    load_checkpoints,
-)
 from visualization.minimap import (
     DEFAULT_ROAD_CACHE_PATH,
     Minimap,
 )
-
-
-class TestTown03Checkpoints(unittest.TestCase):
-    """Verifies checkpoint loading, validation, and JSON integrity."""
-
-    def test_config_file_exists(self):
-        """Check that config/checkpoints_town03.json exists."""
-        self.assertTrue(
-            os.path.isfile(DEFAULT_CONFIG_PATH),
-            f"Checkpoint file not found: {DEFAULT_CONFIG_PATH}",
-        )
-
-    def test_checkpoint_count_and_ids(self):
-        """Check that exactly 10 checkpoints P1 to P10 are present."""
-        manager = CheckpointManager.load(DEFAULT_CONFIG_PATH)
-        self.assertEqual(len(manager), 10, "Must contain exactly 10 checkpoints")
-
-        expected_ids = [f"P{i}" for i in range(1, 11)]
-        actual_ids = [cp.id for cp in manager.checkpoints]
-        self.assertEqual(actual_ids, expected_ids, "Checkpoint IDs must be P1 through P10 in order")
-
-    def test_checkpoint_fields_validity(self):
-        """Check all required fields, valid world coordinates, and GPS data."""
-        manager = CheckpointManager.load(DEFAULT_CONFIG_PATH)
-        for cp in manager.checkpoints:
-            self.assertTrue(cp.id.startswith("P"), f"Invalid ID {cp.id}")
-            self.assertTrue(len(cp.name) > 0, f"Empty name for {cp.id}")
-            self.assertTrue(len(cp.region) > 0, f"Empty region for {cp.id}")
-
-            # Verify reasonable Town03 coordinates (-300 to +300 meters)
-            self.assertTrue(-300.0 <= cp.x <= 300.0, f"{cp.id} X out of Town03 bounds: {cp.x}")
-            self.assertTrue(-300.0 <= cp.y <= 300.0, f"{cp.id} Y out of Town03 bounds: {cp.y}")
-            self.assertTrue(-10.0 <= cp.z <= 50.0, f"{cp.id} Z out of bounds: {cp.z}")
-
-            # Verify road parameters
-            self.assertIsInstance(cp.road_id, int)
-            self.assertIsInstance(cp.lane_id, int)
-            self.assertGreaterEqual(cp.s, 0.0)
-
-            # Verify GPS parameters
-            self.assertIsInstance(cp.latitude, float)
-            self.assertIsInstance(cp.longitude, float)
-            self.assertIsInstance(cp.altitude, float)
-
-    def test_checkpoint_spatial_distribution(self):
-        """Check that checkpoints are distributed across Town03 and not clustered."""
-        checkpoints = load_checkpoints(DEFAULT_CONFIG_PATH)
-        min_distance = 35.0  # meters
-
-        for i in range(len(checkpoints)):
-            for j in range(i + 1, len(checkpoints)):
-                c1, c2 = checkpoints[i], checkpoints[j]
-                dist = math.hypot(c1.x - c2.x, c1.y - c2.y)
-                self.assertGreater(
-                    dist,
-                    min_distance,
-                    f"Checkpoints {c1.id} and {c2.id} are too close ({dist:.1f} m < {min_distance} m)",
-                )
-
-    def test_serialization_roundtrip(self):
-        """Verify to_dict and from_dict produce identical checkpoint data."""
-        checkpoints = load_checkpoints(DEFAULT_CONFIG_PATH)
-        for cp in checkpoints:
-            data = cp.to_dict()
-            restored = Checkpoint.from_dict(data)
-            self.assertEqual(cp.id, restored.id)
-            self.assertAlmostEqual(cp.x, restored.x, places=2)
-            self.assertAlmostEqual(cp.y, restored.y, places=2)
-            self.assertAlmostEqual(cp.z, restored.z, places=2)
-            self.assertEqual(cp.road_id, restored.road_id)
-            self.assertEqual(cp.lane_id, restored.lane_id)
-            self.assertAlmostEqual(cp.s, restored.s, places=2)
 
 
 class TestMinimapCoordinateTransformation(unittest.TestCase):
@@ -210,7 +132,7 @@ class TestRoadCacheData(unittest.TestCase):
     """Verifies road cache file structure and geometry."""
 
     def test_road_cache_file_exists(self):
-        """Check that config/town03_roads_cache.json exists."""
+        """Check that config/town04_roads_cache.json exists."""
         self.assertTrue(
             os.path.isfile(DEFAULT_ROAD_CACHE_PATH),
             f"Road cache file not found: {DEFAULT_ROAD_CACHE_PATH}",
@@ -220,7 +142,7 @@ class TestRoadCacheData(unittest.TestCase):
         """Check roads and bounding box inside cache."""
         with open(DEFAULT_ROAD_CACHE_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
-        self.assertEqual(data.get("map"), "Town03")
+        self.assertEqual(data.get("map"), "Town04")
         bounds = data.get("bounds", {})
         self.assertIn("min_x", bounds)
         self.assertIn("max_x", bounds)

@@ -1,5 +1,7 @@
 """End-to-end tests for Node 1 EdgeNavClient <-> Node 2 Edge Server + local fallback."""
 
+import importlib.util
+import shutil
 import socket
 import subprocess
 import sys
@@ -22,9 +24,14 @@ class TestEdgeClientAndFallback(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.port = _find_free_port()
+        server_python = (
+            sys.executable
+            if importlib.util.find_spec("uvicorn") is not None
+            else (shutil.which("python") or sys.executable)
+        )
         cls.proc = subprocess.Popen(
             [
-                sys.executable,
+                server_python,
                 "-m",
                 "uvicorn",
                 "edge_server:app",

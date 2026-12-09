@@ -24,6 +24,22 @@ try:
 except ImportError:
     httpx = None
 
+MODEL_STEER_WEIGHT = 0.25
+
+
+def blend_model_and_navigation_steering(model_steer: float, navigation_steer: float) -> float:
+    """Blends local neural steering with navigation steering command."""
+    return float(
+        max(
+            -1.0,
+            min(
+                1.0,
+                MODEL_STEER_WEIGHT * float(model_steer)
+                + (1.0 - MODEL_STEER_WEIGHT) * float(navigation_steer),
+            ),
+        )
+    )
+
 
 @dataclass
 class _CachedLocation:
@@ -202,9 +218,10 @@ class EdgeNavClient:
         status = data.get("status")
         if status == "AWAITING_DESTINATION":
             origin_2d = (float(data["origin"][0]), float(data["origin"][1]))
-            self.route_id = data["route_id"]
+            route_id = str(data["route_id"])
+            self.route_id = route_id
             self.active_plan = EdgeRoutePlan(
-                route_id=self.route_id,
+                route_id=route_id,
                 map_name=map_name,
                 origin=origin_2d,
                 destination=(0.0, 0.0),
@@ -237,9 +254,10 @@ class EdgeNavClient:
         )
         self._fallback_follower.set_route(local_plan)
 
-        self.route_id = data["route_id"]
+        route_id = str(data["route_id"])
+        self.route_id = route_id
         self.active_plan = EdgeRoutePlan(
-            route_id=self.route_id,
+            route_id=route_id,
             map_name=map_name,
             origin=origin_2d,
             destination=dest_2d,

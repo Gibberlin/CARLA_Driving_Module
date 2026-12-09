@@ -15,15 +15,7 @@ try:
 except ImportError:
     np = None
 
-from navigation.fixed_route import (
-    MODEL_STEER_WEIGHT,
-    ROUTE_CHECKPOINT_IDS,
-    ROUTE_START_SPAWN_INDEX,
-    ROUTE_TOWN,
-    blend_model_and_navigation_steering,
-    build_navigation_agent,
-    build_fixed_route,
-)
+from navigation.edge_client import blend_model_and_navigation_steering
 
 
 CAMERA_WIDTH, CAMERA_HEIGHT = 640, 480
@@ -130,12 +122,6 @@ def parse_args():
                         help="start with the KITTI controller instead of CARLA autopilot")
     parser.set_defaults(start_autopilot=True)
     parser.add_argument(
-        "--navigation",
-        action=argparse.BooleanOptionalAction,
-        default=False,
-        help="use the fixed Town03 route (maximum 3000 m) with navigation-assisted model steering (default: disabled)",
-    )
-    parser.add_argument(
         "--minimap",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -147,8 +133,6 @@ def parse_args():
                         help="minimap pixel dimensions (width and height, default: 260)")
     parser.add_argument("--minimap-opacity", type=float, default=0.85,
                         help="minimap overlay opacity between 0.0 and 1.0 (default: 0.85)")
-    parser.add_argument("--checkpoints-config", default=None,
-                        help="optional path to custom checkpoints JSON file")
     parser.add_argument("--refresh-map-cache", action="store_true",
                         help="force re-extracting map road topology from live CARLA world")
     parser.add_argument("--steer-bias", type=float, default=0.0,
@@ -388,7 +372,6 @@ def main():
     sensors, actors = [], []
     camera_queue = queue.Queue(maxsize=1)
     writer = telemetry = None
-    navigation_agent = navigation_route = route_planner = None
     planned_route_distance = route_progress_m = 0.0
     navigation_steer = None
     status, error_text = "ok", ""
@@ -412,8 +395,6 @@ def main():
     try:
         client = carla.Client(args.host, args.port)
         client.set_timeout(30.0)
-        if args.navigation:
-            print("[navigation] Route navigation is disabled (limited to Town03; deferred until general multi-town navigation is ready). Running in direct driving mode.")
         requested_town = (args.town or "Town04").strip()
         if requested_town.replace("\\", "/").rstrip("/").split("/")[-1].lower() not in ("town04", "town04_opt"):
             raise ValueError(f"Only Town04 is supported in this configuration (got {requested_town!r})")
@@ -435,39 +416,17 @@ def main():
 
         if not spawn_points:
             raise RuntimeError("The current CARLA map has no vehicle spawn points")
-        if args.navigation:
-            ego_spawn = spawn_points[ROUTE_START_SPAWN_INDEX]
-            traffic_spawn_points = [
-                spawn for index, spawn in enumerate(spawn_points)
-                if index != ROUTE_START_SPAWN_INDEX
-            ]
-            random.Random(2026).shuffle(traffic_spawn_points)
-        else:
-            # Fixed starting point (spawn index 0) for consistent mission start
-            ego_spawn = spawn_points[0]
-            traffic_spawn_points = spawn_points[1:]
-            random.Random(2026).shuffle(traffic_spawn_points)
+        # Fixed starting point (spawn index 0) for consistent mission start
+        ego_spawn = spawn_points[0]
+        traffic_spawn_points = spawn_points[1:]
+        random.Random(2026).shuffle(traffic_spawn_points)
 
         ego_bp = blueprints.find("vehicle.tesla.model3")
         ego = world.try_spawn_actor(ego_bp, ego_spawn)
         if ego is None:
-            if args.navigation:
-                raise RuntimeError(
-                    f"Could not spawn at fixed Town03 spawn point "
-                    f"{ROUTE_START_SPAWN_INDEX}; ensure it is not occupied"
-                )
             raise RuntimeError("Could not spawn the ego vehicle at the selected spawn point")
         actors.append(ego)
         ego.set_autopilot(state["auto"], tm.get_port())
-
-        if args.navigation:
-            navigation_agent = build_navigation_agent(
-                ego,
-                world.get_map(),
-                route_planner,
-                navigation_route,
-                args.target_speed,
-            )
 
         vehicle_bps = [
             blueprint for blueprint in blueprints.filter("vehicle.*")
@@ -612,6 +571,7 @@ def main():
                     wait_for_destination=wait_for_ui,
                 )
                 if edge_plan is not None:
+                    planned_route_distance = edge_plan.total_distance_m
                     if edge_plan.polyline_2d:
                         if minimap is not None:
                             minimap.set_destination(*edge_plan.destination)
@@ -646,6 +606,7 @@ def main():
                         origin_heading=ego_spawn.rotation.yaw,
                     )
                     if plan.success:
+                        planned_route_distance = plan.total_distance_m
                         route_follower.set_route(plan)
                         if minimap is not None:
                             minimap.set_route(plan.polyline_2d, plan.total_distance_m)
@@ -756,27 +717,12 @@ def main():
             steer_command = float(np.clip(0.75 * steer_previous + 0.25 * steer_raw, -1.0, 1.0))
             steer_previous = steer_command
 
-            navigation_control = None
-            if navigation_agent is not None and not state["auto"]:
-                navigation_control = navigation_agent.run_step()
-                navigation_steer = float(navigation_control.steer)
-                remaining_waypoints = len(
-                    navigation_agent.get_local_planner().get_plan()
-                )
-                route_progress_m = planned_route_distance * (
-                    1.0 - remaining_waypoints / max(len(navigation_route), 1)
-                )
-                route_progress_m = max(
-                    0.0, min(planned_route_distance, route_progress_m)
-                )
-            else:
-                navigation_steer = None
-
-            # Autonomous road route following and progress tracking
+            # Autonomous road route following and progress tracking (Dynamic Physarum)
             route_steer = None
             route_throttle = None
             route_brake = None
             edge_inst = None
+            navigation_steer = None
             if edge_client is not None and edge_client.active_plan is not None:
                 edge_inst = edge_client.step_navigation(
                     x=location.x,
@@ -789,6 +735,9 @@ def main():
                 route_steer = edge_inst.nav_steer
                 route_throttle = edge_inst.throttle_hint
                 route_brake = edge_inst.brake_hint
+                navigation_steer = route_steer
+                if planned_route_distance > 0.0:
+                    route_progress_m = max(0.0, planned_route_distance - edge_inst.remaining_distance_m)
                 if minimap is not None:
                     if edge_inst.new_destination:
                         minimap.set_destination(*edge_inst.new_destination)
@@ -809,6 +758,9 @@ def main():
                     delta_s=args.fixed_delta,
                     failsafe_blocked=failsafe_active,
                 )
+                navigation_steer = route_steer
+                if planned_route_distance > 0.0:
+                    route_progress_m = max(0.0, planned_route_distance - route_follower.remaining_distance_m)
                 if minimap is not None:
                     minimap.update_progress(
                         location.x,
@@ -834,13 +786,7 @@ def main():
                 throttle, brake = float(control.throttle), float(control.brake)
             else:
                 steer_autopilot = None
-                if navigation_control is not None:
-                    steer_command = blend_model_and_navigation_steering(
-                        steer_command, navigation_steer
-                    )
-                    throttle = float(navigation_control.throttle)
-                    brake = float(navigation_control.brake)
-                elif route_active and route_steer is not None:
+                if route_active and route_steer is not None:
                     if edge_inst is not None:
                         if edge_inst.nav_state == "AWAITING_DESTINATION":
                             throttle, brake, steer_command = 0.0, 1.0, 0.0
@@ -910,7 +856,7 @@ def main():
             mode_name = (
                 "autopilot"
                 if state["auto"]
-                else "model+navigation" if navigation_agent is not None else "model"
+                else "model+navigation" if route_active else "model"
             )
             if failsafe_active:
                 mode_name = f"failsafe+{mode_name}"
@@ -1015,17 +961,6 @@ def main():
                     (0, 165, 255) if edge_inst.using_fallback else (0, 255, 200),
                     1,
                 )
-            elif navigation_agent is not None:
-                cv2.putText(
-                    display,
-                    f"Route {route_progress_m:.0f}/{planned_route_distance:.0f} m "
-                    f"| nav {navigation_steer if navigation_steer is not None else 0.0:+.2f}",
-                    (8, 40),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.45,
-                    (0, 255, 255),
-                    1,
-                )
             elif route_follower is not None and NavigationState is not None and route_follower.state != NavigationState.IDLE:
                 nav_msg = f"Route: {route_follower.state.value}"
                 if route_follower.remaining_distance_m is not None:
@@ -1102,9 +1037,6 @@ def main():
             if route_active and route_follower is not None and NavigationState is not None and route_follower.state == NavigationState.ARRIVED:
                 if not state["auto"]:
                     ego.apply_control(carla.VehicleControl(throttle=0.0, steer=0.0, brake=1.0))
-            if navigation_agent is not None and not state["auto"] and navigation_agent.done():
-                print("[finish] Fixed checkpoint route reached")
-                break
 
     except KeyboardInterrupt:
         status = "interrupted"
