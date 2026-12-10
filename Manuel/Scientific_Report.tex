@@ -1,0 +1,549 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{hyperref}
+
+\title{Scientific Report: CARLA Distributed Driving Module}
+\author{CARLA Driving Module}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+This report describes the computational structure of the CARLA driving
+system. Node 1 performs vehicle-side sensing, learned control, and immediate
+safety checks. Node 2, a separately deployed service, plans routes over a
+cached road graph and streams navigation instructions. The report gives the
+models, mathematical equations, asymptotic costs, and favorable and adverse
+operating cases.
+
+Complexity bounds describe the checked-in Python implementations, not
+wall-clock guarantees. Runtime depends on hardware, graph topology, sensor
+load, solver convergence, and network conditions. Node 2 graph-size and timing
+figures are externally reported values, not measurements reproduced in this
+Node 1 repository.
+\end{abstract}
+
+\section{System model}
+
+Represent the system at simulation time \(t\) by
+\begin{equation}
+\mathcal{S}_t =
+\left(
+\mathcal{I}_t,\,
+\mathcal{P}_t,\,
+\mathcal{N}_t,\,
+\mathcal{C}_t
+\right),
+\end{equation}
+where \(\mathcal{I}_t\) is the local sensor and state input,
+\(\mathcal{P}_t\) is the route plan, \(\mathcal{N}_t\) is edge-server
+availability, and \(\mathcal{C}_t\) is controller and safety state. The
+principal control output is
+\begin{equation}
+\mathbf{u}_t =
+\begin{bmatrix}
+\delta_t & \tau_t & \beta_t
+\end{bmatrix}^{\mathsf T},
+\end{equation}
+where \(\delta_t\), \(\tau_t\), and \(\beta_t\) denote steering, throttle,
+and brake.
+
+\section{Node responsibilities}
+
+\subsection{Node 1: vehicle-side perception and control}
+
+Node 1 is implemented in this checkout. It runs the CARLA loop, reads vehicle
+state and sensors, produces local model controls, checks nearby actors and
+traffic rules, and communicates with Node 2 through
+\texttt{navigation/edge\_client.py}. Its local route follower can continue
+following a route received from Node 2 when subsequent edge requests fail.
+
+The local obstacle brake uses hysteresis. Let \(d_t\) be the nearest eligible
+front-zone clearance and \(b_{t-1}\) the previous brake state:
+\begin{equation}
+b_t =
+\begin{cases}
+0, & \text{if no eligible obstacle is present},\\
+1, & b_{t-1}=0 \text{ and } d_t \leq 5\,\mathrm{m},\\
+0, & b_{t-1}=0 \text{ and } d_t > 5\,\mathrm{m},\\
+1, & b_{t-1}=1 \text{ and } d_t \leq 6\,\mathrm{m},\\
+0, & b_{t-1}=1 \text{ and } d_t > 6\,\mathrm{m}.
+\end{cases}
+\end{equation}
+The wider release threshold reduces rapid on/off transitions. Stop-sign dwell,
+red/yellow-light stopping, and CARLA speed-limit capping are additional local
+rules.
+
+\subsection{Node 2: edge navigation service}
+
+Node 2 is not part of this repository; its architecture is described by the
+Node 2 materials supplied with the request. It owns mission/session state,
+road-graph routing, dynamic obstacle updates, route-step guidance, telemetry,
+and a browser dashboard. Node 1 sends \texttt{/plan\_route} and
+\texttt{/navigation/step} requests. A live deployment must implement the
+request/response contract expected by the client.
+
+If a navigation step fails, Node 1 uses the cached local follower. This
+reduces dependence on continuous network availability but does not guarantee
+that a route exists, that sensors are valid, or that vehicle control is safe
+under every simulator condition.
+
+\section{Learned control models}
+
+\subsection{KITTI-feature MLP}
+
+\texttt{AVControlModel} receives a 14-dimensional normalized feature vector
+\(\mathbf{x}\), including vehicle dynamics and object-detection counts. Its
+layer widths are
+\begin{equation}
+14 \longrightarrow 64 \longrightarrow 32 \longrightarrow 16
+\longrightarrow 3.
+\end{equation}
+For each hidden layer \(\ell\),
+\begin{equation}
+\mathbf{h}_{\ell+1}
+= \operatorname{ReLU}
+\left(W_\ell \mathbf{h}_{\ell}+\mathbf{b}_\ell\right).
+\end{equation}
+Dropout is present in the module definition and disabled in evaluation mode.
+The model emits three values; \texttt{KrittySteeringController} consumes the
+first as its steering prediction and converts degrees to the CARLA convention:
+\begin{equation}
+\delta_{\mathrm{CARLA}} =
+\operatorname{clip}\left(
+-\frac{\delta_{\mathrm{deg}}}{30},-1,1
+\right).
+\end{equation}
+
+For one example, the dense-layer forward pass requires approximately
+\begin{equation}
+14(64)+64(32)+32(16)+16(3)=3{,}504
+\end{equation}
+multiply-accumulate operations (MACs). Thus its arithmetic cost and parameter
+storage are both
+\begin{equation}
+\mathcal{O}\left(\sum_\ell d_\ell d_{\ell+1}\right).
+\end{equation}
+This excludes feature extraction, normalization, and framework overhead.
+
+\subsection{Optional multimodal fusion model}
+
+\texttt{FusedControlModel} combines a five-channel image, LiDAR, radar, and an
+eight-feature state vector. For batch size \(B\), convolution output dimensions
+\(H_\ell,W_\ell\), kernel width \(k_\ell\), channel counts
+\(C_{\ell,\mathrm{in}},C_{\ell,\mathrm{out}}\), and padded point counts
+\(N_L=2048,N_R=128\), its shape-level compute is
+\begin{align}
+T_{\mathrm{fusion}} = \mathcal{O}\Bigg(B\Bigg[
+&\sum_{\ell\in\mathrm{conv}}
+H_\ell W_\ell k_\ell^2
+\cdot C_{\ell,\mathrm{in}}C_{\ell,\mathrm{out}} \notag\\
+&+(N_L+N_R)P
++960(128)+8(32)+32(32)+288(128)+128(3)
+\Bigg]\Bigg),
+\end{align}
+where the per-point encoder cost is
+\begin{equation}
+P=4(32)+32(64)+64(64)=6{,}272\ \mathrm{MACs/point}.
+\end{equation}
+Each point encoder maps \(4\to32\to64\to64\) and uses masked max pooling.
+The state encoder maps \(8\to32\to32\); the control head maps
+\(288\to128\to3\).
+
+At the implemented single-example shape
+\((5\times90\times160)\), the convolutional and linear layers require
+approximately \(28.55\) million MACs. This is a shape-based operation count,
+not measured latency. Compute scales linearly with batch size and, before
+padding, with the number of encoded points. Activation memory is
+\begin{equation}
+\mathcal{O}\left(
+B\left[\sum_\ell H_\ell W_\ell C_\ell+N_L+N_R\right]
+\right),
+\end{equation}
+with fixed weight storage for a given checkpoint.
+
+The output is clipped to steering, throttle, and brake ranges. If predicted
+brake exceeds \(0.15\), the implementation forces throttle to zero. This output
+constraint is not a proof of learned-policy safety.
+
+\subsection{Object detection}
+
+The optional YOLO worker invokes the configured detector at image size 320
+and filters configured object classes. Its detections contribute to the
+KITTI feature counts; the local geometric obstacle check is a separate safety
+path. Since detector architecture and hardware execution are provided by the
+installed Ultralytics package and checkpoint, this repository establishes no
+portable operation count or worst-case inference time. Denote detector cost
+by \(T_Y\); it depends on model, input, device, and inference backend.
+
+\section{Sensor ingestion and model data flow}
+
+When \texttt{--fusion-weights} is selected, Node 1 spawns a separate RGB camera
+and a synchronized fusion rig. The RGB camera operates at 640 by 480 pixels.
+Depth and semantic cameras share the camera transform; LiDAR is mounted at
+\(z=2.2\,\mathrm{m}\), and radar is attached with the camera sensors. All
+sensors use the configured CARLA fixed time step.
+
+\subsection{Frame matching and sensor formats}
+
+Each sensor callback places a measurement into its own queue. On a simulation
+tick, the rig reads the requested frame number: stale frames are discarded, a
+future frame raises a frame-mismatch error, and a missing frame raises a
+timeout. This makes the modalities correspond to the same simulation frame.
+It does not interpolate, repair, or silently substitute missing sensor data.
+
+The LiDAR is configured with 32 channels, 56{,}000 points per second, and a
+50 m range. CARLA's float32 raw buffer is reshaped into points
+\begin{equation}
+\mathbf{p}^{L}_i =
+\begin{bmatrix}
+x_i & y_i & z_i & I_i
+\end{bmatrix}^{\mathsf T},
+\end{equation}
+where \(I_i\) is intensity. Non-finite rows are removed. During dataset loading,
+clouds above 2{,}048 points are sampled without replacement using a
+sample-index-derived random seed; during runtime inference, they are reduced
+with evenly spaced indices. Both paths zero-pad shorter clouds to 2{,}048
+points. The model input scales XYZ by \(1/50\) and leaves intensity unchanged.
+
+Radar is configured for a 35-degree horizontal field of view, a 20-degree
+vertical field of view, and an 80 m range. For each detection with depth \(r\),
+azimuth \(\alpha\), altitude \(\epsilon\), and radial velocity \(v_r\), the
+decoder returns
+\begin{align}
+x &= r\cos(\epsilon)\cos(\alpha),\\
+y &= r\cos(\epsilon)\sin(\alpha),\\
+z &= r\sin(\epsilon),\\
+\mathbf{p}^{R} &= [x,y,z,v_r]^{\mathsf T}.
+\end{align}
+Radar rows are capped/padded to 128; XYZ are divided by 80 and radial velocity
+by 30. The velocity is the CARLA radar measurement; its sign convention is not
+reinterpreted by the loader.
+
+The depth decoder converts CARLA's packed camera bytes to a depth image in
+metres (up to the decoder's 1{,}000 m scale). The semantic decoder extracts
+the class-ID channel. The model preprocessing is
+\begin{align}
+\mathbf{I}_{\mathrm{RGB}} &=
+\operatorname{resize}_{160\times90}
+  \left(\operatorname{RGB}(\mathbf{I}_{\mathrm{BGR}})\right)/255,\\
+\mathbf{I}_{d} &=
+\operatorname{clip}(\mathbf{D}/1000,0,1),\\
+\mathbf{I}_{s} &=
+\operatorname{clip}(\mathbf{S}/22,0,1),\\
+\mathbf{I}_{5} &=
+\operatorname{stack}(\mathbf{I}_{\mathrm{RGB}},\mathbf{I}_{d},\mathbf{I}_{s})
+\in \mathbb{R}^{5\times90\times160}.
+\end{align}
+
+The eight state features are speed, forward speed, heading, yaw rate,
+forward/lateral acceleration, traffic-light state, and speed limit. State is
+standardized with checkpoint statistics:
+\begin{equation}
+x_j = \frac{s_j-\mu_j}{\sigma_j}.
+\end{equation}
+
+\subsection{How the models use sensor data}
+
+The fusion model applies a convolutional image encoder, separate pointwise
+MLPs to LiDAR and radar, and an MLP to state. A point row is encoded as
+\begin{equation}
+\mathbf{z}_i =
+\operatorname{ReLU}\left(
+W_3\operatorname{ReLU}\left(
+W_2\operatorname{ReLU}(W_1\mathbf{p}_i+\mathbf{b}_1)
++\mathbf{b}_2\right)+\mathbf{b}_3
+\right),
+\end{equation}
+with widths \(4\to32\to64\to64\). Invalid padded rows are masked; valid
+features are max-pooled across points, with an all-zero vector used if no valid
+point exists. The image encoder maps the five image channels to 128 features,
+the LiDAR and radar encoders each produce 64 features, and the state encoder
+produces 32. The concatenated 288-feature vector is passed to the control head:
+\begin{equation}
+\mathbf{f} =
+[\mathbf{f}_{I};\mathbf{f}_{L};\mathbf{f}_{R};\mathbf{f}_{s}],
+\qquad
+\hat{\mathbf{u}} =
+W_2\operatorname{ReLU}(W_1\mathbf{f}+\mathbf{b}_1)+\mathbf{b}_2.
+\end{equation}
+The outputs are \([\hat\delta,\hat\tau,\hat\beta]\). Steering is clipped to
+\([-1,1]\), throttle and brake to \([0,1]\), and throttle is set to zero when
+brake exceeds 0.15.
+
+In the non-fusion KITTI path, the 14 normalized features describe vehicle
+dynamics, road-relative heading and curvature, and counts of detected people,
+bicycles, cars, trucks, buses, and traffic lights. The MLP's first output is
+used as steering. YOLO detections also feed the local geometric obstacle
+pipeline. In either mode, a navigation route can provide throttle and brake;
+model steering can be blended with navigation steering. The local obstacle
+and traffic-rule failsafes have final authority to apply full braking.
+
+\section{Data storage and training status}
+
+\texttt{FusedControlDataset} expects a JSON Lines manifest, one record per
+aligned sample, with modality paths relative to the manifest directory. An
+illustrative record is:
+\begin{verbatim}
+{"rgb":"rgb/frame_0001.jpg","depth":"depth/frame_0001.npy",
+ "semantic":"semantic/frame_0001.npy","lidar":"lidar/frame_0001.npy",
+ "radar":"radar/frame_0001.npy","speed_kmh":12.0,
+ "forward_speed_mps":3.3,"heading_deg":1.0,"yaw_rate_rad_s":0.02,
+ "forward_acceleration_mps2":0.1,"lateral_acceleration_mps2":0.0,
+ "traffic_light_state":0.0,"speed_limit_kmh":30.0,
+ "steer":0.05,"throttle":0.3,"brake":0.0}
+\end{verbatim}
+RGB is loaded as an image; depth, semantic, LiDAR, and radar are loaded from
+NumPy \texttt{.npy} files. The loader returns the four model inputs and target
+\([\mathrm{steer},\mathrm{throttle},\mathrm{brake}]\), making it suitable for
+supervised control regression. A caller can organize files as:
+\begin{verbatim}
+fusion_data/
+  manifest.jsonl
+  rgb/
+  depth/
+  semantic/
+  lidar/
+  radar/
+\end{verbatim}
+The repository's ignore rules reserve \texttt{fusion\_data/} for local data,
+but this checkout contains no sensor-to-manifest recording tool.
+\texttt{live\_demo.py} writes scalar telemetry to \texttt{results/live\_*.csv};
+it does not write synchronized raw sensor tensors as training examples.
+
+\texttt{episode\_split\_indices} can reserve complete episodes for validation
+when the caller supplies multiple episode IDs. It selects the last sorted IDs;
+with only one episode, it splits rows by index. Episode-level holdout helps
+prevent adjacent frames from one drive appearing in both train and validation
+sets, reducing validation leakage. The dataset loads modality files on demand
+and stores manifest rows in memory rather than loading every tensor at
+initialization. Point counts and image dimensions are fixed for batch-ready
+inputs. Per-sample seeded subsampling makes dataset samples reproducible.
+
+The checkout contains model definitions, data loading, normalization support,
+and trained checkpoints, but no training loop, optimizer, loss function,
+epoch/batch configuration, learning-rate schedule, or checkpoint-creation
+script. Consequently, the exact training algorithm and any measured
+training-speed or accuracy improvement cannot be established here. Fixed
+tensor shapes cap per-sample work; episode-level validation improves evaluation
+integrity. These are pipeline properties, not measured claims that training
+time or model accuracy has already improved. A defensible training-efficiency
+claim requires fixed data, hardware, and validation splits.
+
+\section{Algorithms used}
+
+\begin{itemize}
+\item Learned control: a dense KITTI-feature MLP and an optional multimodal CNN
+  plus pointwise MLP fusion network.
+\item Object detection: pretrained YOLOv8 Nano via Ultralytics in a worker
+  thread with a one-frame input queue.
+\item Emergency obstacle distance: ego-relative geometry and oriented
+  bounding-box extents produce a 3D clearance estimate for front/front-side
+  actors; actors wholly behind the ego are ignored by this failsafe.
+\item Navigation: Dynamic Physarum conductivity adaptation with Kirchhoff
+  pressure/flux updates and degree-2 road-chain contraction.
+\item Route tracking: a speed-dependent lookahead controller combining
+  Pure-Pursuit-style target selection and Stanley-style heading/cross-track
+  correction, plus longitudinal speed regulation and off-route checks.
+\item Sensor alignment: synchronous CARLA frame matching through per-sensor
+  queues; this is a synchronization strategy, not a learned algorithm.
+\end{itemize}
+
+\section{Stopping-distance analysis}
+
+The emergency rule uses fixed clearance thresholds: activation at 5 m and
+release at 6 m. It does not calculate stopping distance from current speed or
+measured deceleration. The nearest-obstacle distance is geometric clearance
+based on ego-frame forward/lateral separation and vehicle bounding-box extents.
+
+For comparison, a simplified constant-deceleration model is
+\begin{align}
+d_{\mathrm{brake}} &= \frac{v^2}{2a},\\
+d_{\mathrm{total}} &= v\tau+\frac{v^2}{2a},
+\end{align}
+where \(v\) is speed in \(\mathrm{m/s}\), \(a>0\) is braking deceleration in
+\(\mathrm{m/s^2}\), and \(\tau\) is perception/control/actuation delay in
+seconds. On a level surface, an idealized friction-limited model could use
+\(a=\mu_{\mathrm{tire}}g\); actual CARLA braking depends on vehicle physics,
+tires, road, and control response.
+
+For illustration only, assume \(a=4\,\mathrm{m/s^2}\) and
+\(\tau=0.1\,\mathrm{s}\):
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+Speed & Idealized total stopping distance \\
+\midrule
+15 km/h & 2.59 m \\
+25 km/h & 6.72 m \\
+50 km/h & 25.50 m \\
+\bottomrule
+\end{tabular}
+\end{center}
+Thus the 5 m trigger is not by itself a stopping-distance guarantee at the
+default 25 km/h target under these illustrative assumptions. The local rule is
+a reactive failsafe, not a validated braking envelope. The route follower
+separately begins a destination speed ramp inside 20 m and applies full brake
+in its arrival zone; stop signs invoke a 2 s hold after detection within 12 m.
+
+\section{Route following and edge steering}
+
+In blend mode, Node 1 combines local-model steering and navigation steering:
+\begin{equation}
+\delta_t =
+\operatorname{clip}\left(
+0.25\delta_{\mathrm{model},t}
++0.75\delta_{\mathrm{nav},t},-1,1
+\right).
+\end{equation}
+The local follower's target lookahead is
+\begin{equation}
+L_t = \operatorname{clip}(0.35v_t,3.5,8.5)\ \mathrm{m},
+\end{equation}
+where \(v_t\) is the implementation's speed in \(\mathrm{km/h}\). The
+coefficient is the implementation's empirical mapping. Steering combines
+heading and cross-track error, then smooths the command:
+\begin{align}
+\delta_t^* &=
+\operatorname{clip}\left(
+\frac{e_{\psi,t}}{30^\circ}-0.07e_{\perp,t},-1,1
+\right),\\
+\delta_t &=
+\operatorname{clip}\left(
+0.70\delta_{t-1}+0.30\delta_t^*,-1,1
+\right).
+\end{align}
+
+The follower searches at most 25 points when updating the closest waypoint,
+but its forward lookahead scan can inspect the rest of a route. For \(R\)
+waypoints, a step is \(\mathcal{O}(R)\) in the worst case and
+\(\mathcal{O}(25+q)\) when the lookahead scan examines only \(q\) points.
+Additional state is \(\mathcal{O}(1)\) beyond the stored route, which is
+\(\mathcal{O}(R)\).
+
+\section{Dynamic Physarum route solver}
+
+Let \(G=(V,E)\) be the road graph. Degree-2 chains are contracted into a
+topological graph \(G'=(V',E')\), retaining chain geometry and physical
+length. Let \(D_e\) be edge conductivity, \(L_e\) physical chain length, and
+\(P_e\geq1\) an obstacle penalty. Effective length and conductance are
+\begin{equation}
+L_e^{\mathrm{eff}}=L_eP_e,\qquad
+C_e=\frac{D_e}{L_e^{\mathrm{eff}}}.
+\end{equation}
+
+For node pressures \(p\), the grounded Kirchhoff system is
+\begin{equation}
+\sum_{v:(u,v)\in E'} C_{uv}(p_u-p_v)=b_u,
+\end{equation}
+where \(b\) injects flow at the start and removes it at the destination. Edge
+flux and iterative conductivity update are
+\begin{align}
+Q_e &= C_e(p_u-p_v),\\
+D_e^{(k+1)}
+&=\max\left(
+D_{\min},
+\max(0,1-\gamma\Delta t)D_e^{(k)}
++\Delta t\,|Q_e|^\mu
+\right).
+\end{align}
+
+The implementation defaults to \(\mu=1.15\), \(\gamma=1\),
+\(\Delta t=0.5\), and \(D_{\min}=10^{-7}\). It allows 45 cold-start
+iterations and normally 25 warm-start iterations; an environment change can
+restore the cold-start iteration ceiling. It may stop earlier after at least
+eight iterations when the maximum conductivity change is below \(10^{-4}\).
+Warm starts blend prior conductivity with an exploration floor and initial
+conductivity.
+
+\subsection{Complexity}
+
+Let \(n=|V'|\), \(m=|E'|\), \(T\) be the iteration count, \(O_b\) the number
+of obstacles, and \(|E|\) the number of original road segments.
+\begin{itemize}
+\item Graph loading and degree-2 chain contraction take
+  \(\mathcal{O}(|V|+|E|)\) time and storage.
+\item Coordinate snapping and nearest reachable destination selection cost
+  \(\mathcal{O}(|V|)\) each. Connected-component traversal costs
+  \(\mathcal{O}(|V|+|E|)\).
+\item Obstacle penalty checks are \(\mathcal{O}(O_b|E|)\) in the worst case
+  before bounding-box pruning.
+\item Each iteration builds and solves a grounded Laplacian system, then updates
+  edge flux and conductivity. Dense solve mode costs \(\mathcal{O}(n^3)\) time and
+  \(\mathcal{O}(n^2)\) memory per iteration. The implementation uses dense
+  NumPy solves for small reduced systems and SciPy sparse direct solves when
+  there are more than 48 free pressure unknowns. Sparse direct cost depends on
+  matrix fill-in; its worst case can approach dense complexity.
+\item A conservative dense upper bound for the iterative core is
+  \(\mathcal{O}(Tn^3+Tm)\) time and \(\mathcal{O}(n^2+m)\) working memory.
+  In sparse mode, replace \(n^3\) with factorization cost \(F(n,m)\), which
+  depends on topology and ordering.
+\item Flux-guided path extraction and geometry reconstruction add graph/route
+  traversal and neighbor sorting. With high-degree nodes and list operations,
+  path extraction can exceed a simple \(\mathcal{O}(n+m)\) traversal in the
+  worst case.
+\end{itemize}
+
+Degree-2 contraction reduces solver dimension when long road chains dominate.
+It does not guarantee a particular speedup: maps with many intersections
+have a larger \(V'\), and sparse factorization fill-in can be substantial.
+The Node 2 materials supplied with the request report Town04 shrinking from
+15,349 road nodes to 411 terminal nodes and 714 macro-edges, with solve times
+of approximately 17--36 ms. These are reported reference figures, not
+independently measured results from this checkout or a controlled benchmark.
+
+\section{Favorable and adverse operating cases}
+
+\subsection{Favorable case}
+
+A favorable run has a valid Town04 cache, origin and destination in the same
+connected component, an initialized graph, few obstacles, stable sensor
+frames, a warm solver state, early numerical convergence, and a reachable
+low-latency Node 2. Node 1 processes fixed-size features, Node 2 solves on the
+reduced graph, and local safety checks remain active.
+
+At the solver level, identical start and destination nodes take a constant-time
+success branch. For nontrivial routes, a small reduced graph and low iteration
+count are favorable. Warm starts and chain contraction may reduce expected
+work but do not change worst-case bounds.
+
+\subsection{Adverse case}
+
+An adverse run includes a cold start or changed obstacle field, failure to
+converge before the iteration ceiling, a large or dense reduced graph, many
+obstacles intersecting many chains, and poor sparse-matrix fill-in. The solver
+then approaches its maximum iteration count and dense worst-case solve cost.
+The iteration cap does not imply a finite wall-time bound.
+
+Node 2 outage or a late navigation step triggers Node 1's local follower. This
+preserves a control path only if Node 1 has a usable active route. A missing
+cache, disconnected origin/destination, invalid route response, sensor-frame
+timeout, model-load failure, or CARLA failure can still prevent normal
+operation. The synchronized sensor rig raises a timeout when a sensor frame
+does not arrive.
+
+Node 1's other worst-case compute terms include detector cost \(T_Y\), local
+actor-clearance evaluation \(\mathcal{O}(A)\) for \(A\) candidate actors,
+sensor decoding \(\mathcal{O}(HW+N_L+N_R)\), and optional rendering/logging.
+Network delay has no asymptotic bound in this code; the configured step timeout
+selects the local fallback, subject to runtime scheduling.
+
+\section{Limits}
+
+The architecture separates learned vehicle control and immediate safety
+checks from road-level route planning. The learned models have fixed input
+shapes and predictable arithmetic counts, while route-planning cost is
+dominated by reduced-graph Kirchhoff solves and factorization.
+
+These are structural properties, not evidence of collision avoidance,
+generalization, route optimality, or hard real-time operation. Performance
+claims require repeatable CARLA scenarios, stated hardware and versions, raw
+run logs, and baseline comparisons under identical conditions. This software
+is a simulator controller, not a certified real-vehicle driving system.
+
+\end{document}

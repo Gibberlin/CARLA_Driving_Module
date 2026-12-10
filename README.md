@@ -73,3 +73,4 @@ start CARLA or require a separate Node 2 checkout.
 
 - [User Manual](Manuel/User_Manual.md)
 - [Technical Manual](Manuel/Technical_Manual.md)
+- [Scientific Report (PDF)](Manuel/Scientific_Report.pdf) ([Markdown](Manuel/Scientific_Report.md), [LaTeX source](Manuel/Scientific_Report.tex))
