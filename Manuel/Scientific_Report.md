@@ -161,7 +161,168 @@ does not establish a portable asymptotic operation count or worst-case
 inference time for YOLO. Denote that cost by `T_Y`; it depends on model,
 input, device, and inference backend.
 
-## 4. Route following and edge steering
+## 4. Sensor ingestion and model data flow
+
+The fusion sensor rig is spawned when `--fusion-weights` is selected. Node 1
+uses the RGB camera frame plus depth, semantic segmentation, LiDAR, radar, and
+vehicle state. The rig reads each sensor from a queue using the current CARLA
+frame number: older frames are discarded, a future frame is an error, and a
+missing frame raises a timeout. This keeps the modalities aligned rather than
+combining readings from different simulation ticks.
+
+The configured sensors include a 32-channel LiDAR at 56,000 points/second with
+a 50 m range, and radar with 35-degree horizontal and 20-degree vertical field
+of view and an 80 m range. Their measurements are handled as follows:
+
+- **LiDAR:** CARLA's raw float32 buffer is reshaped to rows
+  `[x, y, z, intensity]`. At inference/data loading, non-finite rows are
+  removed, point count is capped at 2,048, and shorter clouds are zero-padded.
+  XYZ coordinates are divided by 50; intensity is left unchanged.
+- **Radar:** Each detection's depth, azimuth, altitude, and radial velocity is
+  converted to `[x, y, z, radial_velocity]`:
+
+  ```text
+  x = depth * cos(altitude) * cos(azimuth)
+  y = depth * cos(altitude) * sin(azimuth)
+  z = depth * sin(altitude)
+  ```
+
+  The model input is capped/padded to 128 points. XYZ are divided by 80 and
+  velocity by 30.
+- **RGB, depth, and semantic image:** RGB is converted from BGR to RGB and
+  resized from the live 640 x 480 camera frame to 160 x 90, then scaled to
+  `[0, 1]`. Depth is decoded from CARLA's packed camera bytes to metres and
+  scaled by 1,000 m. Semantic class IDs are taken from the semantic sensor and
+  scaled by 22. These form one `[5, 90, 160]` tensor: three RGB channels, one
+  depth channel, and one semantic channel.
+- **Vehicle state:** Eight values are used: speed, forward speed, heading,
+  yaw rate, forward/lateral acceleration, traffic-light state, and speed
+  limit. Each is standardized with the checkpoint's state mean and standard
+  deviation.
+
+The fusion model applies a convolutional encoder to the image, independent
+4-to-32-to-64-to-64 pointwise MLP encoders to LiDAR and radar, and an
+8-to-32-to-32 MLP to state. Each point encoder max-pools valid point features;
+all-zero padded rows are masked. The four feature vectors are concatenated and
+the dense control head predicts `[steer, throttle, brake]`. Runtime clips the
+outputs to control ranges and suppresses throttle when brake exceeds 0.15.
+When route following is active, navigation supplies throttle/brake and may be
+blended with model steering; the local obstacle/traffic failsafe can override
+the final control with full braking.
+
+The KITTI-feature MLP takes 14 normalized scalar inputs: vehicle dynamics,
+road-relative heading/curvature, and YOLO class/detection counts. It emits
+three numbers, but the current `KrittySteeringController` consumes the first
+as steering. The YOLO detector itself is a separate pretrained perception
+model; its detections are counted and also used by the local obstacle pipeline.
+
+## 5. Data storage and training status
+
+`FusedControlDataset` expects a JSON Lines manifest, one record per aligned
+training sample, with modality paths relative to the manifest directory and
+control targets:
+
+```json
+{
+  "rgb": "rgb/frame_0001.jpg",
+  "depth": "depth/frame_0001.npy",
+  "semantic": "semantic/frame_0001.npy",
+  "lidar": "lidar/frame_0001.npy",
+  "radar": "radar/frame_0001.npy",
+  "speed_kmh": 12.0,
+  "forward_speed_mps": 3.3,
+  "heading_deg": 1.0,
+  "yaw_rate_rad_s": 0.02,
+  "forward_acceleration_mps2": 0.1,
+  "lateral_acceleration_mps2": 0.0,
+  "traffic_light_state": 0.0,
+  "speed_limit_kmh": 30.0,
+  "steer": 0.05,
+  "throttle": 0.3,
+  "brake": 0.0
+}
+```
+
+RGB is read as an image; depth, semantic, LiDAR, and radar arrays are read from
+NumPy `.npy` files. The loader returns the four model inputs and a target vector
+`[steer, throttle, brake]`, so the data interface is suitable for supervised
+control regression. The `.gitignore` reserves `fusion_data/` for local data,
+but this checkout does not include a sensor-to-manifest recording tool.
+`live_demo.py` writes scalar runtime telemetry to `results/live_*.csv`; it does
+not save the synchronized raw sensor tensors as training examples.
+
+`episode_split_indices` can hold out complete episodes when the caller provides
+multiple episode IDs (using the last sorted IDs for validation). With one
+episode, it splits rows by index instead. Grouping by episode helps keep
+neighboring frames from the same drive out of both training and validation,
+which makes validation less optimistic. The `FusedControlDataset` applies a
+fixed seed per sample for reproducible LiDAR/radar subsampling and loads files
+on demand rather than loading every tensor into memory at initialization.
+
+The repository contains model definitions, dataset loading, normalization
+support, and trained checkpoints, but no training loop, optimizer, loss
+function, epoch/batch configuration, learning-rate schedule, or checkpoint
+creation script. Therefore, the exact training algorithm and any measured
+training-speed or accuracy improvement cannot be established from this
+checkout. Fixed image/point shapes cap model work and make batches uniform;
+episode-level validation improves evaluation integrity. These are useful
+pipeline properties, not evidence that training time or model accuracy has
+already improved. Training efficiency should be measured with fixed dataset,
+hardware, and validation splits.
+
+## 6. Algorithms used
+
+- **Learned control:** a dense KITTI-feature MLP and an optional multimodal CNN
+  plus pointwise MLP fusion network. The latter is a regression model, not a
+  route planner.
+- **Object detection:** pretrained YOLOv8 Nano through Ultralytics, run in a
+  worker thread with a one-frame input queue.
+- **Emergency obstacle distance:** ego-relative geometry and oriented
+  bounding-box extents produce a 3D clearance estimate for front/front-side
+  actors; actors wholly behind the ego vehicle are ignored for this failsafe.
+- **Navigation:** Dynamic Physarum conductivity adaptation on a road graph,
+  with Kirchhoff pressure/flux updates and degree-2 chain contraction.
+- **Route tracking:** a speed-dependent lookahead controller combining
+  Pure-Pursuit-style target selection and Stanley-style heading/cross-track
+  correction, plus longitudinal speed regulation and off-route checks.
+- **Sensor alignment:** synchronous CARLA frame matching through per-sensor
+  queues; it is a synchronization strategy, not a learned algorithm.
+
+## 7. Stopping-distance analysis
+
+The implemented emergency rule uses fixed clearance thresholds: brake
+activation at 5 m and release at 6 m. It does **not** calculate stopping
+distance from current speed or measured deceleration. Its nearest-obstacle
+distance is a geometric clearance based on ego-frame forward/lateral
+separation and vehicle bounding-box extents.
+
+For comparison, a simplified constant-deceleration stopping model is:
+
+```text
+d_brake = v^2 / (2*a)
+d_total = v*tau + v^2 / (2*a)
+```
+
+Here `v` is speed in m/s, `a` is positive braking deceleration in m/s^2, and
+`tau` is perception/control/actuation delay in seconds. On a level surface, an
+idealized friction-limited model might use `a = mu*g`; actual CARLA braking
+depends on vehicle physics, tires, road, and control response.
+
+Illustration only, with assumed `a = 4 m/s^2` and `tau = 0.1 s`:
+
+| Speed | Idealized total stopping distance |
+| --- | ---: |
+| 15 km/h | 2.59 m |
+| 25 km/h | 6.72 m |
+| 50 km/h | 25.50 m |
+
+Thus a 5 m trigger is not by itself a stopping-distance guarantee at the
+default 25 km/h target under these illustrative assumptions. The local rule is
+a reactive failsafe, not a validated braking envelope. The route follower
+separately begins a destination speed ramp inside 20 m and applies full brake
+in its arrival zone; stop signs invoke a 2 s hold after detection within 12 m.
+
+## 8. Route following and edge steering
 
 When both local-model and navigation steering are active in blend mode, the
 client computes:
@@ -192,7 +353,7 @@ a route with `R` waypoints, one step is `O(R)` in the worst case and
 `O(25 + q)` when the lookahead scan examines only `q` points. It uses
 `O(1)` additional state beyond its stored route, which is `O(R)`.
 
-## 5. Dynamic Physarum route solver
+## 9. Dynamic Physarum route solver
 
 Let `G=(V,E)` be the road graph. Degree-2 chains are contracted into a
 topological graph `G'=(V',E')`, retaining each chain's geometry and physical
@@ -229,7 +390,7 @@ eight iterations when the maximum conductivity change is below `1e-4`.
 Warm starts blend the prior conductivity state with an exploration floor and
 the initial conductivity.
 
-### 5.1 Complexity
+### 9.1 Complexity
 
 Let `n=|V'|`, `m=|E'|`, `T` be the number of solver iterations,
 `O_b` the number of obstacles, and `|E|` the number of original road
@@ -269,7 +430,7 @@ of approximately 17–36 ms. Treat these numbers as reported reference results:
 they have not been independently measured under this Node 1 checkout,
 specified hardware, or a controlled benchmark.
 
-## 6. End-to-end best and worst cases
+## 10. End-to-end best and worst cases
 
 ### Favorable / best case
 
@@ -313,7 +474,7 @@ is not asymptotically bounded by the local code; the step timeout bounds how
 long the client waits before choosing the local fallback, subject to runtime
 scheduling.
 
-## 7. Summary and limits
+## 11. Summary and limits
 
 The architecture separates learned vehicle control and immediate safety
 checks from road-level route planning. The two learned models have fixed input
@@ -333,7 +494,9 @@ conditions.
 - [KITTI-feature model](../kritty_motion_controller.py)
 - [Multimodal model](../fused_control_model.py)
 - [Synchronized sensor rig](../fused_carla_sensors.py)
+- [Runtime sensor/model integration and local safety](../live_demo.py)
 - [Dynamic Physarum solver](../navigation/physarum_solver.py)
 - [Road-cache router](../navigation/offline_router.py)
 - [Local route follower](../navigation/route_follower.py)
 - [Node 1 edge client](../navigation/edge_client.py)
+- [Fusion dataset and model tests](../tests/test_fused_control_model.py)

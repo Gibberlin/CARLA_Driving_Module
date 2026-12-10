@@ -28,7 +28,7 @@ figures are externally reported values, not measurements reproduced in this
 Node 1 repository.
 \end{abstract}
 
-\section{System model and nodes}
+\section{System model}
 
 Represent the system at simulation time \(t\) by
 \begin{equation}
@@ -52,6 +52,8 @@ principal control output is
 \end{equation}
 where \(\delta_t\), \(\tau_t\), and \(\beta_t\) denote steering, throttle,
 and brake.
+
+\section{Node responsibilities}
 
 \subsection{Node 1: vehicle-side perception and control}
 
@@ -178,6 +180,216 @@ path. Since detector architecture and hardware execution are provided by the
 installed Ultralytics package and checkpoint, this repository establishes no
 portable operation count or worst-case inference time. Denote detector cost
 by \(T_Y\); it depends on model, input, device, and inference backend.
+
+\section{Sensor ingestion and model data flow}
+
+When \texttt{--fusion-weights} is selected, Node 1 spawns a separate RGB camera
+and a synchronized fusion rig. The RGB camera operates at 640 by 480 pixels.
+Depth and semantic cameras share the camera transform; LiDAR is mounted at
+\(z=2.2\,\mathrm{m}\), and radar is attached with the camera sensors. All
+sensors use the configured CARLA fixed time step.
+
+\subsection{Frame matching and sensor formats}
+
+Each sensor callback places a measurement into its own queue. On a simulation
+tick, the rig reads the requested frame number: stale frames are discarded, a
+future frame raises a frame-mismatch error, and a missing frame raises a
+timeout. This makes the modalities correspond to the same simulation frame.
+It does not interpolate, repair, or silently substitute missing sensor data.
+
+The LiDAR is configured with 32 channels, 56{,}000 points per second, and a
+50 m range. CARLA's float32 raw buffer is reshaped into points
+\begin{equation}
+\mathbf{p}^{L}_i =
+\begin{bmatrix}
+x_i & y_i & z_i & I_i
+\end{bmatrix}^{\mathsf T},
+\end{equation}
+where \(I_i\) is intensity. Non-finite rows are removed. During dataset loading,
+clouds above 2{,}048 points are sampled without replacement using a
+sample-index-derived random seed; during runtime inference, they are reduced
+with evenly spaced indices. Both paths zero-pad shorter clouds to 2{,}048
+points. The model input scales XYZ by \(1/50\) and leaves intensity unchanged.
+
+Radar is configured for a 35-degree horizontal field of view, a 20-degree
+vertical field of view, and an 80 m range. For each detection with depth \(r\),
+azimuth \(\alpha\), altitude \(\epsilon\), and radial velocity \(v_r\), the
+decoder returns
+\begin{align}
+x &= r\cos(\epsilon)\cos(\alpha),\\
+y &= r\cos(\epsilon)\sin(\alpha),\\
+z &= r\sin(\epsilon),\\
+\mathbf{p}^{R} &= [x,y,z,v_r]^{\mathsf T}.
+\end{align}
+Radar rows are capped/padded to 128; XYZ are divided by 80 and radial velocity
+by 30. The velocity is the CARLA radar measurement; its sign convention is not
+reinterpreted by the loader.
+
+The depth decoder converts CARLA's packed camera bytes to a depth image in
+metres (up to the decoder's 1{,}000 m scale). The semantic decoder extracts
+the class-ID channel. The model preprocessing is
+\begin{align}
+\mathbf{I}_{\mathrm{RGB}} &=
+\operatorname{resize}_{160\times90}
+  \left(\operatorname{RGB}(\mathbf{I}_{\mathrm{BGR}})\right)/255,\\
+\mathbf{I}_{d} &=
+\operatorname{clip}(\mathbf{D}/1000,0,1),\\
+\mathbf{I}_{s} &=
+\operatorname{clip}(\mathbf{S}/22,0,1),\\
+\mathbf{I}_{5} &=
+\operatorname{stack}(\mathbf{I}_{\mathrm{RGB}},\mathbf{I}_{d},\mathbf{I}_{s})
+\in \mathbb{R}^{5\times90\times160}.
+\end{align}
+
+The eight state features are speed, forward speed, heading, yaw rate,
+forward/lateral acceleration, traffic-light state, and speed limit. State is
+standardized with checkpoint statistics:
+\begin{equation}
+x_j = \frac{s_j-\mu_j}{\sigma_j}.
+\end{equation}
+
+\subsection{How the models use sensor data}
+
+The fusion model applies a convolutional image encoder, separate pointwise
+MLPs to LiDAR and radar, and an MLP to state. A point row is encoded as
+\begin{equation}
+\mathbf{z}_i =
+\operatorname{ReLU}\left(
+W_3\operatorname{ReLU}\left(
+W_2\operatorname{ReLU}(W_1\mathbf{p}_i+\mathbf{b}_1)
++\mathbf{b}_2\right)+\mathbf{b}_3
+\right),
+\end{equation}
+with widths \(4\to32\to64\to64\). Invalid padded rows are masked; valid
+features are max-pooled across points, with an all-zero vector used if no valid
+point exists. The image encoder maps the five image channels to 128 features,
+the LiDAR and radar encoders each produce 64 features, and the state encoder
+produces 32. The concatenated 288-feature vector is passed to the control head:
+\begin{equation}
+\mathbf{f} =
+[\mathbf{f}_{I};\mathbf{f}_{L};\mathbf{f}_{R};\mathbf{f}_{s}],
+\qquad
+\hat{\mathbf{u}} =
+W_2\operatorname{ReLU}(W_1\mathbf{f}+\mathbf{b}_1)+\mathbf{b}_2.
+\end{equation}
+The outputs are \([\hat\delta,\hat\tau,\hat\beta]\). Steering is clipped to
+\([-1,1]\), throttle and brake to \([0,1]\), and throttle is set to zero when
+brake exceeds 0.15.
+
+In the non-fusion KITTI path, the 14 normalized features describe vehicle
+dynamics, road-relative heading and curvature, and counts of detected people,
+bicycles, cars, trucks, buses, and traffic lights. The MLP's first output is
+used as steering. YOLO detections also feed the local geometric obstacle
+pipeline. In either mode, a navigation route can provide throttle and brake;
+model steering can be blended with navigation steering. The local obstacle
+and traffic-rule failsafes have final authority to apply full braking.
+
+\section{Data storage and training status}
+
+\texttt{FusedControlDataset} expects a JSON Lines manifest, one record per
+aligned sample, with modality paths relative to the manifest directory. An
+illustrative record is:
+\begin{verbatim}
+{"rgb":"rgb/frame_0001.jpg","depth":"depth/frame_0001.npy",
+ "semantic":"semantic/frame_0001.npy","lidar":"lidar/frame_0001.npy",
+ "radar":"radar/frame_0001.npy","speed_kmh":12.0,
+ "forward_speed_mps":3.3,"heading_deg":1.0,"yaw_rate_rad_s":0.02,
+ "forward_acceleration_mps2":0.1,"lateral_acceleration_mps2":0.0,
+ "traffic_light_state":0.0,"speed_limit_kmh":30.0,
+ "steer":0.05,"throttle":0.3,"brake":0.0}
+\end{verbatim}
+RGB is loaded as an image; depth, semantic, LiDAR, and radar are loaded from
+NumPy \texttt{.npy} files. The loader returns the four model inputs and target
+\([\mathrm{steer},\mathrm{throttle},\mathrm{brake}]\), making it suitable for
+supervised control regression. A caller can organize files as:
+\begin{verbatim}
+fusion_data/
+  manifest.jsonl
+  rgb/
+  depth/
+  semantic/
+  lidar/
+  radar/
+\end{verbatim}
+The repository's ignore rules reserve \texttt{fusion\_data/} for local data,
+but this checkout contains no sensor-to-manifest recording tool.
+\texttt{live\_demo.py} writes scalar telemetry to \texttt{results/live\_*.csv};
+it does not write synchronized raw sensor tensors as training examples.
+
+\texttt{episode\_split\_indices} can reserve complete episodes for validation
+when the caller supplies multiple episode IDs. It selects the last sorted IDs;
+with only one episode, it splits rows by index. Episode-level holdout helps
+prevent adjacent frames from one drive appearing in both train and validation
+sets, reducing validation leakage. The dataset loads modality files on demand
+and stores manifest rows in memory rather than loading every tensor at
+initialization. Point counts and image dimensions are fixed for batch-ready
+inputs. Per-sample seeded subsampling makes dataset samples reproducible.
+
+The checkout contains model definitions, data loading, normalization support,
+and trained checkpoints, but no training loop, optimizer, loss function,
+epoch/batch configuration, learning-rate schedule, or checkpoint-creation
+script. Consequently, the exact training algorithm and any measured
+training-speed or accuracy improvement cannot be established here. Fixed
+tensor shapes cap per-sample work; episode-level validation improves evaluation
+integrity. These are pipeline properties, not measured claims that training
+time or model accuracy has already improved. A defensible training-efficiency
+claim requires fixed data, hardware, and validation splits.
+
+\section{Algorithms used}
+
+\begin{itemize}
+\item Learned control: a dense KITTI-feature MLP and an optional multimodal CNN
+  plus pointwise MLP fusion network.
+\item Object detection: pretrained YOLOv8 Nano via Ultralytics in a worker
+  thread with a one-frame input queue.
+\item Emergency obstacle distance: ego-relative geometry and oriented
+  bounding-box extents produce a 3D clearance estimate for front/front-side
+  actors; actors wholly behind the ego are ignored by this failsafe.
+\item Navigation: Dynamic Physarum conductivity adaptation with Kirchhoff
+  pressure/flux updates and degree-2 road-chain contraction.
+\item Route tracking: a speed-dependent lookahead controller combining
+  Pure-Pursuit-style target selection and Stanley-style heading/cross-track
+  correction, plus longitudinal speed regulation and off-route checks.
+\item Sensor alignment: synchronous CARLA frame matching through per-sensor
+  queues; this is a synchronization strategy, not a learned algorithm.
+\end{itemize}
+
+\section{Stopping-distance analysis}
+
+The emergency rule uses fixed clearance thresholds: activation at 5 m and
+release at 6 m. It does not calculate stopping distance from current speed or
+measured deceleration. The nearest-obstacle distance is geometric clearance
+based on ego-frame forward/lateral separation and vehicle bounding-box extents.
+
+For comparison, a simplified constant-deceleration model is
+\begin{align}
+d_{\mathrm{brake}} &= \frac{v^2}{2a},\\
+d_{\mathrm{total}} &= v\tau+\frac{v^2}{2a},
+\end{align}
+where \(v\) is speed in \(\mathrm{m/s}\), \(a>0\) is braking deceleration in
+\(\mathrm{m/s^2}\), and \(\tau\) is perception/control/actuation delay in
+seconds. On a level surface, an idealized friction-limited model could use
+\(a=\mu_{\mathrm{tire}}g\); actual CARLA braking depends on vehicle physics,
+tires, road, and control response.
+
+For illustration only, assume \(a=4\,\mathrm{m/s^2}\) and
+\(\tau=0.1\,\mathrm{s}\):
+\begin{center}
+\begin{tabular}{lc}
+\toprule
+Speed & Idealized total stopping distance \\
+\midrule
+15 km/h & 2.59 m \\
+25 km/h & 6.72 m \\
+50 km/h & 25.50 m \\
+\bottomrule
+\end{tabular}
+\end{center}
+Thus the 5 m trigger is not by itself a stopping-distance guarantee at the
+default 25 km/h target under these illustrative assumptions. The local rule is
+a reactive failsafe, not a validated braking envelope. The route follower
+separately begins a destination speed ramp inside 20 m and applies full brake
+in its arrival zone; stop signs invoke a 2 s hold after detection within 12 m.
 
 \section{Route following and edge steering}
 
