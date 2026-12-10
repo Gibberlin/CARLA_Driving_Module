@@ -43,7 +43,8 @@ CARLA_Driving_Module/
 ├── visualization/
 │   └── minimap.py                # Live 2D road map + route overlay
 ├── config/                       # Road geometry caches (Town04)
-├── tests/                        # Unit & live Node 1 ↔ Node 2 integration tests
+├── tests/                        # Offline unit tests and local edge API contract tests
+├── Manuel/                       # User and technical manuals
 ├── steer_model.pth               # Pretrained KITTI steering weights
 ├── steer_fusion.pth              # Pretrained multimodal weights
 ├── yolov8n.pt                    # YOLOv8 Nano weights
@@ -63,3 +64,12 @@ python live_demo.py --edge-nav-url http://<NODE2_IP>:8000
 ```bash
 python -m unittest discover -s tests -v
 ```
+
+The Node 1 tests run offline. The edge-client test uses a local HTTP fixture
+that exercises the Node 2 API contract and Node 1 fallback behavior; it does not
+start CARLA or require a separate Node 2 checkout.
+
+## Manuals
+
+- [User Manual](Manuel/User_Manual.md)
+- [Technical Manual](Manuel/Technical_Manual.md)
