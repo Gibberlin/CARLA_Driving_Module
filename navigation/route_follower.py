@@ -177,22 +177,18 @@ class RouteFollower:
         rem_dist = dist_to_destination
         self.remaining_distance_m = rem_dist
 
-        # 5. Lateral Steering Control (Stanley / Pure Pursuit combination)
-        target_yaw = float(target_wp.transform.rotation.yaw)
+        # 5. Lateral Steering Control (Smooth Pure Pursuit toward lookahead point)
+        dx_to_target = target_pt[0] - current_x
+        dy_to_target = target_pt[1] - current_y
+        if math.hypot(dx_to_target, dy_to_target) > 0.25:
+            target_yaw = math.degrees(math.atan2(dy_to_target, dx_to_target))
+        else:
+            target_yaw = float(target_wp.transform.rotation.yaw)
         car_yaw = (float(current_yaw_deg) + 180.0) % 360.0 - 180.0
         heading_err = (target_yaw - car_yaw + 180.0) % 360.0 - 180.0
 
-        # Cross-track error relative to target segment forward direction
-        target_forward = target_wp.transform.get_forward_vector()
-        target_right = target_wp.transform.get_right_vector()
-        dx_loc = current_x - target_pt[0]
-        dy_loc = current_y - target_pt[1]
-        cross_track = dx_loc * target_right.x + dy_loc * target_right.y
-
         # Steering command calculation (negative = left, positive = right in CARLA)
-        # Heading component + cross track damping
-        steer_target = (heading_err / 30.0) - (0.07 * cross_track)
-        steer_target = float(np.clip(steer_target, -1.0, 1.0))
+        steer_target = float(np.clip(heading_err / 35.0, -1.0, 1.0))
 
         # Smooth steering rate
         steer_command = float(np.clip(0.70 * self.previous_steer + 0.30 * steer_target, -1.0, 1.0))

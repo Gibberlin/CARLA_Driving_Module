@@ -143,8 +143,8 @@ def parse_args():
                         help="optional explicit destination world coordinates X Y (default: snaps to minimap destination)")
     parser.add_argument("--edge-nav-url", default=None,
                         help="Node 2 Edge Navigation Server URL (e.g. http://192.168.1.50:8000 or http://127.0.0.1:8000)")
-    parser.add_argument("--edge-steer-mode", choices=("blend", "nav_only", "model_only"), default="blend",
-                        help="how Node 1 combines PilotNet steering with Node 2 nav_steer (default: blend)")
+    parser.add_argument("--edge-steer-mode", choices=("blend", "nav_only", "model_only"), default="nav_only",
+                        help="how Node 1 combines neural steering with Node 2 nav_steer (default: nav_only)")
     parser.add_argument("--edge-timeout", type=float, default=0.06,
                         help="per-tick timeout in seconds before falling back to local cached route (default: 0.06)")
     parser.add_argument("--edge-step-stride", type=int, default=1,

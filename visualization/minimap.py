@@ -368,8 +368,7 @@ class Minimap:
         - Minimap Image: +px = Right, +py = Down (0 at top, size at bottom)
         """
         px = int(round(self.offset_x + (x - self.min_x) * self.scale))
-        # Note the inverted vertical axis: (self.max_y - y)
-        py = int(round(self.offset_y + (self.max_y - y) * self.scale))
+        py = int(round(self.offset_y + (y - self.min_y) * self.scale))
 
         # Clamp to panel boundaries
         px = max(0, min(self.size - 1, px))
@@ -377,21 +376,10 @@ class Minimap:
         return px, py
 
     def yaw_to_direction(self, yaw_deg: float) -> Tuple[float, float]:
-        """Converts CARLA vehicle yaw angle (degrees) to a 2D pixel direction unit vector.
-
-        In CARLA (Unreal Engine):
-        - yaw = 0 deg: vehicle faces +X (East -> Right on screen)
-        - yaw = 90 deg: vehicle faces +Y (North -> Up on screen)
-        - yaw = 180 / -180 deg: vehicle faces -X (West -> Left on screen)
-        - yaw = -90 deg: vehicle faces -Y (South -> Down on screen)
-
-        In Minimap pixel coordinates (with inverted vertical axis):
-        - dx_pixel = cos(yaw)
-        - dy_pixel = -sin(yaw)  (pointing UP when yaw = 90)
-        """
+        """Converts CARLA vehicle yaw angle (degrees) to a 2D pixel direction unit vector."""
         rad = math.radians(yaw_deg)
         dx_pixel = math.cos(rad)
-        dy_pixel = -math.sin(rad)
+        dy_pixel = math.sin(rad)
         return dx_pixel, dy_pixel
 
     def _render_static_base(self) -> None:

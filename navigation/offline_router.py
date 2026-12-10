@@ -104,6 +104,7 @@ class OfflineCacheRouter:
         self.physarum_config = physarum_config or PhysarumConfig()
         self._cached_map_key: Optional[str] = None
         self._cached_graph: Optional[nx.Graph] = None
+        self._cached_digraph: Optional[nx.DiGraph] = None
         self._cached_solver: Optional[DynamicPhysarumSolver] = None
         self._cached_bounds: Dict[str, float] = {}
         self._directed_out_yaws: Dict[Tuple[float, float], List[float]] = {}
@@ -144,6 +145,7 @@ class OfflineCacheRouter:
             data = json.load(f)
 
         graph = nx.Graph()
+        digraph = nx.DiGraph()
         directed_yaws: Dict[Tuple[float, float], List[float]] = {}
         grid = self.snap_grid_m
         for seg in data.get("roads", []):
@@ -153,7 +155,9 @@ class OfflineCacheRouter:
             n1 = (_snap(float(s[0]), grid), _snap(float(s[1]), grid))
             n2 = (_snap(float(e[0]), grid), _snap(float(e[1]), grid))
             if n1 != n2:
-                graph.add_edge(n1, n2, weight=math.hypot(n1[0] - n2[0], n1[1] - n2[1]))
+                w = math.hypot(n1[0] - n2[0], n1[1] - n2[1])
+                graph.add_edge(n1, n2, weight=w)
+                digraph.add_edge(n1, n2, weight=w)
                 seg_yaw = math.degrees(math.atan2(n2[1] - n1[1], n2[0] - n1[0]))
                 directed_yaws.setdefault(n1, []).append(seg_yaw)
 
@@ -164,6 +168,7 @@ class OfflineCacheRouter:
         # Evict previous map graph & solver immediately to keep RAM usage minimal
         self._cached_map_key = key
         self._cached_graph = graph
+        self._cached_digraph = digraph
         self._cached_solver = solver
         self._cached_bounds = data.get("bounds", {})
         self._directed_out_yaws = directed_yaws
